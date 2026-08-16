@@ -14,6 +14,15 @@ pub const SIMULATED_WSS_API_BYBIT_PRI: &str = "wss://stream-testnet.bybit.com/v5
 pub const REST_API_FUT_KUCOIN: &str = "https://api-futures.kucoin.com";
 pub const REST_API_SPOT_KUCOIN: &str = "https://api.kucoin.com";
 
+// ── OKEX URL (constants.py:92-100) ───────────────────────────────────
+//
+// 生产走 aws 域名（延迟更低），模拟盘走主站域名 + x-simulated-trading 头。
+pub const REST_API_OKEX: &str = "https://aws.okx.com";
+pub const WSS_API_OKEX_PRI: &str = "wss://ws.okx.com:8443/ws/v5/private";
+pub const SIMULATED_REST_API_OKEX: &str = "https://www.okx.com";
+pub const SIMULATED_WSS_API_OKEX_PRI: &str =
+    "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999";
+
 /// 与 Python 版 `cfg` dict 一一对应。
 #[derive(Debug, Clone, Deserialize)]
 pub struct OmsConfig {
@@ -45,6 +54,10 @@ pub struct OmsConfig {
     /// KuCoin fut 全仓/逐仓，默认 cross（client.py:308 取值后 .upper()）
     #[serde(default = "default_margin_mode")]
     pub margin_mode: String,
+
+    /// OKEX 的 broker 返佣码，写入下单参数的 tag（okex/client.py:107-109）
+    #[serde(default)]
+    pub broker_code: Option<String>,
 
     /// 覆盖 REST base url，缺省按 exchange + simulated 推导
     #[serde(default)]
@@ -101,19 +114,38 @@ impl OmsConfig {
                     REST_API_SPOT_KUCOIN.to_string()
                 }
             }
+            // okex/client.py:92-97 —— 模拟盘用主站域名，生产用 aws 域名
+            "okex" | "okx" => {
+                if self.simulated {
+                    SIMULATED_REST_API_OKEX.to_string()
+                } else {
+                    REST_API_OKEX.to_string()
+                }
+            }
             other => panic!("unsupported exchange: {}", other),
         }
     }
 
-    /// 仅 Bybit 用；KuCoin 的 WS 端点由 bullet-private 动态下发。
+    /// Bybit 与 OKEX 用；KuCoin 的 WS 端点由 bullet-private 动态下发。
     pub fn wss_private_url(&self) -> String {
         if let Some(u) = &self.wss_url {
             return u.clone();
         }
-        if self.simulated {
-            SIMULATED_WSS_API_BYBIT_PRI.to_string()
-        } else {
-            WSS_API_BYBIT_PRI.to_string()
+        match self.exchange.to_lowercase().as_str() {
+            "okex" | "okx" => {
+                if self.simulated {
+                    SIMULATED_WSS_API_OKEX_PRI.to_string()
+                } else {
+                    WSS_API_OKEX_PRI.to_string()
+                }
+            }
+            _ => {
+                if self.simulated {
+                    SIMULATED_WSS_API_BYBIT_PRI.to_string()
+                } else {
+                    WSS_API_BYBIT_PRI.to_string()
+                }
+            }
         }
     }
 }
@@ -189,5 +221,48 @@ mod tests {
         let cfg = OmsConfig::from_json_str(raw).unwrap();
         assert_eq!(cfg.rest_base_url(), SIMULATED_REST_API_BYBIT);
         assert_eq!(cfg.wss_private_url(), SIMULATED_WSS_API_BYBIT_PRI);
+    }
+
+    /// OKEX 生产走 aws 域名，模拟盘走主站域名
+    #[test]
+    fn okex_urls_switch_on_simulated() {
+        let raw = r#"{"port":6500,"exchange":"okex","product_type":"swap",
+                      "api_key":"k","secret_key":"s","pass_phrase":"p"}"#;
+        let cfg = OmsConfig::from_json_str(raw).unwrap();
+        assert_eq!(cfg.rest_base_url(), REST_API_OKEX);
+        assert_eq!(cfg.wss_private_url(), WSS_API_OKEX_PRI);
+
+        let raw_sim = r#"{"port":6500,"exchange":"okex","product_type":"swap",
+                          "simulated":true,"api_key":"k","secret_key":"s","pass_phrase":"p"}"#;
+        let sim = OmsConfig::from_json_str(raw_sim).unwrap();
+        assert_eq!(sim.rest_base_url(), SIMULATED_REST_API_OKEX);
+        assert_eq!(sim.wss_private_url(), SIMULATED_WSS_API_OKEX_PRI);
+    }
+
+    /// exchange 名允许写 okx（constants.py 里 EX_NAME_OKX = 'OKEX'，
+    /// 但 mds-rs 用 "OKEX" | "OKX" 两种都收，这里保持宽容）
+    #[test]
+    fn okx_alias_is_accepted() {
+        let raw = r#"{"port":6500,"exchange":"okx","product_type":"spot",
+                      "api_key":"k","secret_key":"s","pass_phrase":"p"}"#;
+        let cfg = OmsConfig::from_json_str(raw).unwrap();
+        assert_eq!(cfg.rest_base_url(), REST_API_OKEX);
+        assert_eq!(cfg.wss_private_url(), WSS_API_OKEX_PRI);
+    }
+
+    /// broker_code 可选，缺省为 None（不写 tag 参数）
+    #[test]
+    fn broker_code_is_optional() {
+        let raw = r#"{"port":6500,"exchange":"okex","product_type":"swap",
+                      "api_key":"k","secret_key":"s","pass_phrase":"p"}"#;
+        assert!(OmsConfig::from_json_str(raw).unwrap().broker_code.is_none());
+
+        let raw2 = r#"{"port":6500,"exchange":"okex","product_type":"swap",
+                       "api_key":"k","secret_key":"s","pass_phrase":"p",
+                       "broker_code":"abc123"}"#;
+        assert_eq!(
+            OmsConfig::from_json_str(raw2).unwrap().broker_code.as_deref(),
+            Some("abc123")
+        );
     }
 }

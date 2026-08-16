@@ -10,6 +10,7 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 |---|---|---|
 | Bybit | `spot` / `linear` / `margin` | margin 走 `category=spot` + `isLeverage=1` |
 | KuCoin | `fut` / `spot` | spot 实为 margin HF（`autoBorrow`/`autoRepay`） |
+| OKEX | `spot` / `swap` / `fut` / `option` | 全部走 V5 API，合约按 `posSide` 开平仓 |
 
 设计文档：[docs/superpowers/specs/2026-08-16-rust-oms-design.md](docs/superpowers/specs/2026-08-16-rust-oms-design.md)
 
@@ -72,6 +73,16 @@ Nacos dataId 与字段完全沿用 Python 版：
 
 `log_level` 沿用 Python logging 数值（10=DEBUG / 20=INFO / 30=WARNING / 40=ERROR）。
 `RUST_LOG` 环境变量可覆盖。
+
+各交易所的必填字段：
+
+| 交易所 | 必填 | 可选 |
+|---|---|---|
+| Bybit | `api_key` `secret_key` | — |
+| KuCoin | `api_key` `secret_key` `pass_phrase` | `margin_mode`（默认 cross，仅 fut） |
+| OKEX | `api_key` `secret_key` `pass_phrase` | `broker_code`（返佣码，写入下单 `tag`） |
+
+`exchange` 写 `okex` 或 `okx` 都可以。
 
 ### Nacos 凭据
 
@@ -187,10 +198,24 @@ KuCoin 无 testnet，只能用小仓位实盘验证。Bybit margin 与 KuCoin ma
 - Nacos 凭据走环境变量而非硬编码
 - Nacos 响应用 `text()` 解析（Nacos v1 返回纯文本，`json()` 会失败）
 - 状态转换集中在 core actor，消除了 Python 版 `_send_order` 并发改 pool 的竞态
+- **OKEX option 的 `ordType`**：Python 版写成 `'0'`（旧 v3 格式，`okex/utils.py:104-105`），
+  V5 已统一为 `limit` / `post_only` / `ioc` / `market`。这里按 V5 正确取值实现，
+  与其他三种 instrument 一致，并补上了 Python 未映射的 `FOK`
+- **OKEX 断线重连**：Python 版是 `continue` 立即重连（`okex/utils.py:416-420`），
+  持续失败时会打满 CPU；这里加了 3 秒退避
+- **OKEX `unfilled_amount`**：Python 用 `str(float(sz) - float(accFillSz))`
+  会产生 `0.0023199999999999997` 这类浮点残渣，这里改用 Decimal 精确计算
+- **OKEX 查单失败**：Python 版对 v3 错误码（35029 / 36216）伪造一条
+  `state: closed` 的更新；V5 错误码已变更且语义不同，这里返回 None
+  不做状态推进（更安全，避免误判订单已关闭）
 
 ## 未实现
 
-- 其他交易所（OKEX / BIT / HASHKEY / BINANCE / WOOX / DERIBIT）
+- 其他交易所（BIT / HASHKEY / BINANCE / WOOX / DERIBIT）
+- OKEX 的批量下单/撤单（`place_batch_order` / `batch_cancel_order`）——
+  `orderService.py` 从未调用
 - `rate_limit.py` / `order_request.py` / `latency.py` —— 已确认 `orderService.py`
   从未调用，是死代码
+- `do_pull_after_cancel` / `check_order_state` / `support_cancel_all` ——
+  同样未被 `orderService.py` 调用
 - `publish_executions` / `MsgServer` —— 生产配置默认关闭

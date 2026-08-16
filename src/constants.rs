@@ -35,6 +35,38 @@ pub const PRODUCT_BYBIT_SPOT_MARGIN: &str = "margin";
 pub const PRODUCT_KUCOIN_SPOT: &str = "spot";
 pub const PRODUCT_KUCOIN_FUT: &str = "fut";
 
+// ── OKEX 产品类型 (constants.py:20-25) ───────────────────────────────
+//
+// 配置里的 product_type 用框架的通用命名，需映射成 OKX 的 instType。
+pub const PRODUCT_OKEX_SPOT: &str = "spot";
+pub const PRODUCT_OKEX_SWAP: &str = "swap";
+pub const PRODUCT_OKEX_FUT: &str = "fut";
+pub const PRODUCT_OKEX_OPT: &str = "option";
+
+// ── OKX instType (okex/utils.py:47-50) ──────────────────────────────
+//
+// 注意 fut 对应的是 "futures"（发给交易所时转大写 FUTURES）。
+pub const OKEX_INSTRUMENT_SPOT: &str = "spot";
+pub const OKEX_INSTRUMENT_SWAP: &str = "swap";
+pub const OKEX_INSTRUMENT_FUT: &str = "futures";
+pub const OKEX_INSTRUMENT_OPT: &str = "option";
+
+/// okex/utils.py:427-436 —— product_type -> instrument_type
+pub fn okex_instrument_type(product_type: &str) -> Option<&'static str> {
+    match product_type {
+        PRODUCT_OKEX_SPOT => Some(OKEX_INSTRUMENT_SPOT),
+        PRODUCT_OKEX_SWAP => Some(OKEX_INSTRUMENT_SWAP),
+        PRODUCT_OKEX_FUT => Some(OKEX_INSTRUMENT_FUT),
+        PRODUCT_OKEX_OPT => Some(OKEX_INSTRUMENT_OPT),
+        _ => None,
+    }
+}
+
+/// 是否为合约类（需要 posSide 方向参数）
+pub fn okex_is_contract(instrument_type: &str) -> bool {
+    instrument_type == OKEX_INSTRUMENT_SWAP || instrument_type == OKEX_INSTRUMENT_FUT
+}
+
 // ── 缓存清理参数 (orderService.py:14-17) ─────────────────────────────
 /// thr_cache_handler 运行周期（分钟）
 pub const MAX_UPDATE_DELAY_IN_MINUTE: u64 = 5;

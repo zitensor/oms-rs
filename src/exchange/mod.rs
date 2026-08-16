@@ -10,6 +10,7 @@ pub mod ws;
 
 pub mod bybit;
 pub mod kucoin;
+pub mod okex;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod mock;
@@ -45,6 +46,7 @@ pub trait ExchangeAdapter: Send + Sync {
 pub enum Adapter {
     Bybit(bybit::BybitAdapter),
     Kucoin(kucoin::KucoinAdapter),
+    Okex(okex::OkexAdapter),
     /// 集成测试用的可编程假 adapter
     #[cfg(any(test, feature = "test-util"))]
     Mock(mock::MockAdapter),
@@ -56,6 +58,7 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.create_order(order).await,
             Adapter::Kucoin(a) => a.create_order(order).await,
+            Adapter::Okex(a) => a.create_order(order).await,
             #[cfg(any(test, feature = "test-util"))]
             Adapter::Mock(a) => a.create_order(order).await,
         }
@@ -65,6 +68,7 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.cancel_order(req).await,
             Adapter::Kucoin(a) => a.cancel_order(req).await,
+            Adapter::Okex(a) => a.cancel_order(req).await,
             #[cfg(any(test, feature = "test-util"))]
             Adapter::Mock(a) => a.cancel_order(req).await,
         }
@@ -74,6 +78,7 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.get_order_info(exchange_order_id, symbol).await,
             Adapter::Kucoin(a) => a.get_order_info(exchange_order_id, symbol).await,
+            Adapter::Okex(a) => a.get_order_info(exchange_order_id, symbol).await,
             #[cfg(any(test, feature = "test-util"))]
             Adapter::Mock(a) => a.get_order_info(exchange_order_id, symbol).await,
         }
@@ -83,6 +88,7 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.spawn_order_update_stream(tx),
             Adapter::Kucoin(a) => a.spawn_order_update_stream(tx),
+            Adapter::Okex(a) => a.spawn_order_update_stream(tx),
             #[cfg(any(test, feature = "test-util"))]
             Adapter::Mock(a) => a.spawn_order_update_stream(tx),
         }
@@ -97,8 +103,10 @@ pub async fn build_adapter(cfg: &OmsConfig) -> Result<Adapter, String> {
     match cfg.exchange.to_lowercase().as_str() {
         "bybit" => Ok(Adapter::Bybit(bybit::BybitAdapter::new(cfg)?)),
         "kucoin" => Ok(Adapter::Kucoin(kucoin::KucoinAdapter::new(cfg).await?)),
+        // constants.py 里 EX_NAME_OKX = 'OKEX'，两种拼写都接受
+        "okex" | "okx" => Ok(Adapter::Okex(okex::OkexAdapter::new(cfg).await?)),
         other => Err(format!(
-            "unsupported exchange: {} (supported: bybit, kucoin)",
+            "unsupported exchange: {} (supported: bybit, kucoin, okex)",
             other
         )),
     }

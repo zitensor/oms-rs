@@ -13,6 +13,7 @@
 
 - Bybit：`spot` / `linear` / `margin`
 - KuCoin：`spot`（实为 margin HF）/ `fut`
+- OKEX：`spot` / `swap` / `fut` / `option`（全部走 V5 API）
 
 即当前生产在跑的全部 8 个进程：
 
@@ -25,8 +26,10 @@ OMS_KUCOIN_BITENSOR_FUT_8613     OMS_KUCOIN_BITENSOR_SPOT_8623
 
 明确不做：
 
-- OKEX / BIT / HASHKEY / BINANCE / WOOX / DERIBIT 适配器（`exchange_adapter` 其余约 8000 行）
+- BIT / HASHKEY / BINANCE / WOOX / DERIBIT 适配器
+- 批量下单/撤单（`place_batch_order` / `batch_cancel_order`）—— `orderService.py` 从未调用
 - `rate_limit.py` / `order_request.py` / `latency.py` —— 已确认 `orderService.py` 从未调用，是死代码
+- `do_pull_after_cancel` / `check_order_state` / `support_cancel_all` —— 同样未被调用
 - `publish_executions` / `MsgServer`（生产配置默认 false，未启用）
 
 ## 2. 架构：单 owner Actor
@@ -74,6 +77,7 @@ src/core/{mod,order,order_pool,id_card,client_handler,exchange_handler,cache}.rs
 src/exchange/{mod,types,http,ws}.rs
 src/exchange/bybit/{rest,wss,sign}.rs
 src/exchange/kucoin/{rest,wss,sign,symbols}.rs
+src/exchange/okex/{rest,wss,sign}.rs
 ```
 
 ## 4. 从 mds-rs 复用
@@ -200,6 +204,39 @@ operation, strategy_order_id, session_id, error
 - 启动预热：`GET /api/v1/contracts/active` 建 `symbol -> multiplier(unit)` 表；
   `GET /api/v1/positions` 建 `position_val` 表（只取 `marginMode=="CROSS"`）
 - `/contract/positionAll` 推送时更新 `position_val[symbol] = markValue`
+
+### OKEX（来源 `exchange_adapter/okex/{client,utils}.py`，全部走 V5）
+
+- 签名：`base64(hmac_sha256(secret, timestamp + METHOD + request_path + body))`
+  - `timestamp` 是 **ISO8601 毫秒字符串**（`2026-08-16T09:28:52.302Z`，24 字符），
+    与 Bybit 的 hex 毫秒整数、KuCoin 的 base64 秒级整数都不同
+  - `request_path` 必须含 querystring，且与实际 URL 完全一致
+  - 头：`OK-ACCESS-KEY` / `OK-ACCESS-SIGN` / `OK-ACCESS-TIMESTAMP` / `OK-ACCESS-PASSPHRASE`
+  - 模拟盘额外带 `x-simulated-trading: 1`
+- REST：`POST /api/v5/trade/order`、`GET /api/v5/trade/order?instId=&ordId=`、
+  `POST /api/v5/trade/cancel-order`
+  - 响应包裹：`code == "0"` 时取 `data`，否则按 `data[0].sCode/sMsg` 报错
+    （错误文本保持 Python 的 `"sCode: x, sMsg: y"` 格式）
+- 下单参数：`instId` / `clOrdId` / `px` / `sz` / `side` / `ordType` / `tdMode=cross`
+  - `ordType` 全部用 V5 取值：`GTC->limit`、`POST_ONLY->post_only`、`IOC->ioc`、
+    `MARKET->market`、`FOK->fok`
+  - 合约（swap / futures）带 `posSide`：卖开/买平 -> `short`，卖平/买开 -> `long`；
+    净持仓模式（启动时查 `GET /api/v5/account/config` 得 `posMode == "net_mode"`）
+    固定传 `net`
+  - 现货 `margin_trade == "cross-margin"` 时带 `ccy`（单币种保证金模式的全仓杠杆单）
+  - 配置了 `broker_code` 则写入 `tag`
+- 私有 WS `wss://ws.okx.com:8443/ws/v5/private`
+  - 先发 `op: login` 帧，签名 message 是 `{秒级timestamp}GET/users/self/verify`
+  - 再订阅 `{"channel":"orders","instType":"SPOT|SWAP|FUTURES|OPTION"}`
+  - 保活是**应用层纯文本** `"ping"` / `"pong"`（不是 JSON），recv 超时 25s 后发
+- 状态归一：`live` / `partially_filled` -> `open`，其余 -> `closed`
+- 归一化事件字段：`exchange_order_id`(ordId), `client_order_id`(clOrdId),
+  `last_update_timestamp`(uTime), `state`, `avg_price`(avgPx，空串转 "0"),
+  `size`(sz), `executed_size`(accFillSz), `unfilled_amount`(sz - accFillSz)
+- `executed_val` 不填：OKX 现货只给 `fillNotionalUsd`（美元计价），
+  与 `executed_val` 的 quote 币口径不同，混用会导致成交额错误
+- Python 版按 instrument_type 分支算的 `side` / `offset` / `type` / `price` / `symbol`
+  字段，`thr_exchange_wss_handler` 一个都不读，故 Rust 侧统一处理不再分叉
 
 ## 9. 配置
 
