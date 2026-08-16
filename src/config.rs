@@ -154,7 +154,7 @@ impl OmsConfig {
 mod tests {
     use super::*;
 
-    /// 生产快照 OMS_BYBIT_MX_LINEAR_6017 原文
+    /// 生产快照 OMS_BYBIT_MX_LINEAR_6017 的结构（凭据已替换为假值）
     #[test]
     fn parses_bybit_linear_snapshot() {
         let raw = r#"{
@@ -164,8 +164,8 @@ mod tests {
             "exchange":"bybit",
             "product_type":"linear",
             "simulated": false,
-            "api_key":"eU4pwLXznrM3mPPdkK",
-            "secret_key":"REDACTED",
+            "api_key":"EXAMPLE_API_KEY",
+            "secret_key":"EXAMPLE_SECRET_KEY",
             "log_level":20,
             "log_file":"/home/ec2-user/log/oms/wssServer_bybit_mx_linear_6017.log",
             "log_stream":true
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(cfg.pass_phrase, "");
     }
 
-    /// 生产快照 OMS_KUCOIN_QDSK_FUT_8620 原文
+    /// 生产快照 OMS_KUCOIN_QDSK_FUT_8620 的结构（凭据已替换为假值）
     #[test]
     fn parses_kucoin_fut_snapshot() {
         let raw = r#"{
@@ -192,9 +192,9 @@ mod tests {
             "exchange":"kucoin",
             "product_type":"fut",
             "simulated": false,
-            "api_key" : "68c8d670df90c30001d16a98",
-            "secret_key" : "REDACTED",
-            "pass_phrase" : "REDACTED",
+            "api_key" : "EXAMPLE_API_KEY",
+            "secret_key" : "EXAMPLE_SECRET_KEY",
+            "pass_phrase" : "EXAMPLE_PASSPHRASE",
             "log_level":20,
             "log_file":"/home/ec2-user/log/oms/wssServer_kucoin_mm_fut_8620.log",
             "log_stream":true
