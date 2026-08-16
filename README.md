@@ -1,0 +1,196 @@
+# oms-rs
+
+Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssServer.py`
++ `orderService.py`，作为**严格 drop-in 替换**：策略端（`liqLib/client/broker.py`）
+零修改，改端口即可灰度。
+
+支持交易所：
+
+| 交易所 | product_type | 说明 |
+|---|---|---|
+| Bybit | `spot` / `linear` / `margin` | margin 走 `category=spot` + `isLeverage=1` |
+| KuCoin | `fut` / `spot` | spot 实为 margin HF（`autoBorrow`/`autoRepay`） |
+
+设计文档：[docs/superpowers/specs/2026-08-16-rust-oms-design.md](docs/superpowers/specs/2026-08-16-rust-oms-design.md)
+
+## 架构
+
+单 owner Actor：`OmsCore` task 独占持有全部订单状态，零锁。所有输入汇聚到
+一个 mpsc channel，REST 调用在独立 task 并发执行后经 channel 回灌，
+使状态转换只发生在一处。
+
+```
+策略端 Broker ──ws──> ws_server ──┐
+交易所私有 WS ────────────────────┤──> CoreEvent mpsc ──> OmsCore actor
+5 分钟 GC 定时器 ─────────────────┘                          │
+                                                            ├─spawn─> REST task
+                     order_update / error <─────────────────┘         │
+                                    ▲                                 │
+                                    └──── RestResult 回灌 ────────────┘
+```
+
+对应关系：
+
+| Python | Rust |
+|---|---|
+| `thr_client_handler` | `core/client_handler.rs` |
+| `thr_exchange_wss_handler` | `core/exchange_handler.rs` |
+| `thr_cache_handler` | `core/cache.rs` |
+| `_send_order` | `core/send_order.rs` |
+| `OrderPool` | `core/order_pool.rs` |
+| `OrderIdCardPack` | `core/id_card.rs` |
+| `BaseWssServer` | `server/ws_server.rs` |
+| `exchange_adapter/<exch>/client.py` | `exchange/<exch>/` |
+
+## 构建
+
+```bash
+cargo build --release
+cargo test
+```
+
+## 配置
+
+Nacos dataId 与字段完全沿用 Python 版：
+
+```json
+{
+  "ip": "0.0.0.0",
+  "port": 6017,
+  "account": "",
+  "exchange": "bybit",
+  "product_type": "linear",
+  "simulated": false,
+  "api_key": "...",
+  "secret_key": "...",
+  "pass_phrase": "...",
+  "log_level": 20,
+  "log_file": "/home/ec2-user/log/oms/wssServer_bybit_mx_linear_6017.log",
+  "log_stream": true
+}
+```
+
+`log_level` 沿用 Python logging 数值（10=DEBUG / 20=INFO / 30=WARNING / 40=ERROR）。
+`RUST_LOG` 环境变量可覆盖。
+
+### Nacos 凭据
+
+**凭据不写进源码**（Python 版 `infrastructure/config.py` 硬编码了明文密码，
+这里改为环境变量）。建一个不进仓库的 env 文件：
+
+```bash
+mkdir -p ~/.oms-rs
+cat > ~/.oms-rs/nacos.env <<'EOF'
+export NCS_SERVER_ADDRESSES="https://your-nacos-host:443"
+export NCS_NAMESPACE="public"
+export NCS_USERNAME="your-user"
+export NCS_PASSWORD="your-password"
+EOF
+chmod 600 ~/.oms-rs/nacos.env
+```
+
+远端不可达时会自动回落本地快照（`nacos-data/snapshot/<dataId>+DEFAULT_GROUP+<namespace>`），
+并兼容读取 `infrastructure/nacos-data/snapshot/` 下的既有快照。
+
+## 运行
+
+启动参数与 Python 版完全一致：
+
+```bash
+# Nacos 配置
+./scripts/start_oms_rs.sh OMS_BYBIT_MX_LINEAR_6017
+./scripts/start_oms_rs.sh OMS_BYBIT_MX_LINEAR_6017 stop
+
+# 直接运行
+source ~/.oms-rs/nacos.env
+./target/release/oms-rs -ncs OMS_BYBIT_MX_LINEAR_6017
+
+# 本地 JSON 文件配置
+./target/release/oms-rs -f /path/to/config.json
+
+# 环境变量指定 dataId（等价 Python 版的 NCS）
+NCS=OMS_BYBIT_MX_LINEAR_6017 ./target/release/oms-rs
+```
+
+健康检查：`GET /healthz` 返回 `OK`。
+
+## systemd
+
+```ini
+[Unit]
+Description=OMS Rust Service (%i)
+After=network.target
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/home/ec2-user/oms-rs
+EnvironmentFile=/home/ec2-user/.oms-rs/nacos.env
+ExecStart=/home/ec2-user/oms-rs/target/release/oms-rs -ncs %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+存为 `/etc/systemd/system/oms-rs@.service` 后：
+
+```bash
+sudo systemctl enable --now oms-rs@OMS_BYBIT_MX_LINEAR_6017
+```
+
+## Docker
+
+```bash
+# 多阶段构建
+docker build -t oms-rs .
+
+# 用本机已编译的二进制（迭代快）
+cargo build --release && docker build -f Dockerfile.local -t oms-rs:local .
+
+docker run --rm \
+  -e NCS_SERVER_ADDRESSES=... -e NCS_USERNAME=... -e NCS_PASSWORD=... \
+  -p 6017:6017 oms-rs -ncs OMS_BYBIT_MX_LINEAR_6017
+```
+
+## 灰度切换步骤
+
+Rust 版与 Python 版协议完全兼容，可按进程逐个替换：
+
+1. **testnet 验证**（仅 Bybit）：把 Nacos 配置的 `simulated` 设为 `true`，
+   用新端口起 Rust 版，跑 `python3 liqLib/client/broker.py -e bybit -p <port> ...`
+   下小单/撤单，与 Python 版日志逐条对比
+2. **新端口小仓位实盘**：复制一份 Nacos 配置改端口，起 Rust 版，
+   策略指向新端口，观察成交与撤单是否正常
+3. **切换**：策略端配置改回原端口前，先停 Python 版再起 Rust 版占用该端口
+4. **回滚**：停 Rust 版、起 Python 版即可，两者状态互不依赖
+   （OMS 的订单状态是进程内的，重启后靠策略端重发恢复）
+
+KuCoin 无 testnet，只能用小仓位实盘验证。Bybit margin 与 KuCoin margin HF
+涉及真实借贷，灰度时优先放最小仓位。
+
+## 与 Python 版的行为差异
+
+刻意保留的既有语义（详见设计文档第 7 节）：
+
+- 时间戳带 `-8h` 偏移
+- 任何订单更新都推给策略端（Python 的 `if True: # update_order`）
+- `avg_price < 0` 时直接采用交易所的 `executed_val`，不做乘法
+- 撤单成功发 `order_update` 而非 `cancel_order` 消息
+- Bybit 每天 23:30 后主动断开重连一次
+
+有意改进的部分（不影响协议）：
+
+- REST 用进程级共享 `reqwest::Client`（带超时与连接池），
+  Python 每次请求新建 `aiohttp.ClientSession` 且无超时
+- Nacos 凭据走环境变量而非硬编码
+- Nacos 响应用 `text()` 解析（Nacos v1 返回纯文本，`json()` 会失败）
+- 状态转换集中在 core actor，消除了 Python 版 `_send_order` 并发改 pool 的竞态
+
+## 未实现
+
+- 其他交易所（OKEX / BIT / HASHKEY / BINANCE / WOOX / DERIBIT）
+- `rate_limit.py` / `order_request.py` / `latency.py` —— 已确认 `orderService.py`
+  从未调用，是死代码
+- `publish_executions` / `MsgServer` —— 生产配置默认关闭

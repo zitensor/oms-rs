@@ -28,6 +28,14 @@ uuid = { version = "1", features = ["v4"] }
 urlencoding = "2"
 rand = "0.8"
 
+[features]
+# 暴露 MockAdapter 与 CaptureSink 给 tests/ 下的集成测试
+test-util = []
+
+[dev-dependencies]
+# 集成测试需要 test-util 下的 MockAdapter / CaptureSink
+oms-rs = { path = ".", features = ["test-util"] }
+
 [profile.release]
 opt-level = 3
 lto = true

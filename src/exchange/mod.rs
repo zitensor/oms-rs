@@ -11,6 +11,9 @@ pub mod ws;
 pub mod bybit;
 pub mod kucoin;
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod mock;
+
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
@@ -42,6 +45,9 @@ pub trait ExchangeAdapter: Send + Sync {
 pub enum Adapter {
     Bybit(bybit::BybitAdapter),
     Kucoin(kucoin::KucoinAdapter),
+    /// 集成测试用的可编程假 adapter
+    #[cfg(any(test, feature = "test-util"))]
+    Mock(mock::MockAdapter),
 }
 
 #[async_trait]
@@ -50,6 +56,8 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.create_order(order).await,
             Adapter::Kucoin(a) => a.create_order(order).await,
+            #[cfg(any(test, feature = "test-util"))]
+            Adapter::Mock(a) => a.create_order(order).await,
         }
     }
 
@@ -57,6 +65,8 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.cancel_order(req).await,
             Adapter::Kucoin(a) => a.cancel_order(req).await,
+            #[cfg(any(test, feature = "test-util"))]
+            Adapter::Mock(a) => a.cancel_order(req).await,
         }
     }
 
@@ -64,6 +74,8 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.get_order_info(exchange_order_id, symbol).await,
             Adapter::Kucoin(a) => a.get_order_info(exchange_order_id, symbol).await,
+            #[cfg(any(test, feature = "test-util"))]
+            Adapter::Mock(a) => a.get_order_info(exchange_order_id, symbol).await,
         }
     }
 
@@ -71,6 +83,8 @@ impl ExchangeAdapter for Adapter {
         match self {
             Adapter::Bybit(a) => a.spawn_order_update_stream(tx),
             Adapter::Kucoin(a) => a.spawn_order_update_stream(tx),
+            #[cfg(any(test, feature = "test-util"))]
+            Adapter::Mock(a) => a.spawn_order_update_stream(tx),
         }
     }
 }

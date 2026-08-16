@@ -56,6 +56,53 @@ impl ClientSink for crate::server::WsServer {
     }
 }
 
+/// 测试用 sink，按顺序记录所有发给策略端的消息。
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+pub struct CaptureSink {
+    pub sent: std::sync::Mutex<Vec<(String, Value)>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl CaptureSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 取出所有消息的 (message_type, data) 摘要
+    pub fn messages(&self) -> Vec<Value> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// 只保留指定 message_type 的消息
+    pub fn of_type(&self, t: &str) -> Vec<Value> {
+        self.messages()
+            .into_iter()
+            .filter(|m| m["message_type"] == t)
+            .collect()
+    }
+
+    pub fn clear(&self) {
+        self.sent.lock().unwrap().clear();
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl ClientSink for CaptureSink {
+    fn send(&self, conn_id: &str, msg: &Value) -> bool {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((conn_id.to_string(), msg.clone()));
+        true
+    }
+}
+
 pub struct OmsCore<S: ClientSink> {
     /// connection_id -> pool。None key 是哨兵 pool（orderService.py:147）
     pub orders: HashMap<ConnKey, OrderPool>,

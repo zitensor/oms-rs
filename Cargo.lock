@@ -1093,6 +1093,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "oms-rs",
  "rand",
  "reqwest",
  "rust_decimal",
