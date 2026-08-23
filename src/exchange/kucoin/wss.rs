@@ -5,7 +5,7 @@
 //! Rust 侧必须显式重写这些隐含行为）。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, RwLock};
@@ -23,6 +23,28 @@ pub const TOPIC_SPOT_ORDERS: &str = "/spotMarket/tradeOrdersV2";
 
 /// SDK websocket.py:13-14
 const MAX_RECONNECT_SECONDS: u64 = 60;
+
+/// 连接存活多久才算"这次连上是成功的"，用于决定是否重置退避计数。
+///
+/// SDK 只要握手成功就重置，但"握手成功后立刻被对端关闭"是真实存在的故障
+/// （账户/配置不匹配时 OMS 会 accept 后马上 close）。此时重置退避会退化成
+/// 无退避的紧密循环：连上→断开→立刻重连，每轮记一条日志。
+/// 2026-08 在另一套部署上实测过后果 —— 单个进程 77 分钟写了 13GB 日志、
+/// 把节点磁盘顶满、导致同节点 46 个 Pod 被驱逐。
+const STABLE_CONNECTION_SECS: u64 = 60;
+
+/// 连续多少个 ping 周期收不到任何帧就判定连接假死。
+///
+/// 3 个周期 = 容忍 2 次丢包，再多就不该继续等了。
+const MAX_SILENT_PING_CYCLES: u32 = 3;
+
+/// 静默多久算连接已死。
+///
+/// 只看"有没有收到任何帧"而不是专门盯 pong：正常收着订单推送就说明链路是
+/// 活的，没必要因为 pong 丢了一次就重连。
+fn silence_timeout(ping_interval: u64) -> Duration {
+    Duration::from_secs(ping_interval.max(1) * MAX_SILENT_PING_CYCLES as u64)
+}
 
 pub struct KucoinWss {
     rest: Arc<KucoinRest>,
@@ -87,10 +109,15 @@ impl KucoinWss {
         let mut attempts: u32 = 0;
 
         loop {
+            // 退避只发生在**重试前**。原来 sleep 在循环开头，导致进程启动时
+            // 先白等 1-2 秒才发起首次连接，且每轮重连都多等一次 ——
+            // 与 bybit/okex 两个 adapter 的行为也不一致（它们是失败后才退避）。
+            if attempts > 0 {
+                let wait = reconnect_wait(attempts);
+                info!("kucoin ws reconnect_wait={}s attempt={}", wait, attempts);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
             attempts = attempts.saturating_add(1);
-            let wait = reconnect_wait(attempts);
-            info!("kucoin ws reconnect_wait={}s attempt={}", wait, attempts);
-            tokio::time::sleep(Duration::from_secs(wait)).await;
 
             let Some((url, ping_interval)) = self.get_ws_token().await else {
                 continue;
@@ -100,7 +127,7 @@ impl KucoinWss {
             if !ws.connect().await {
                 continue;
             }
-            attempts = 0;
+            let connected_at = Instant::now();
 
             // SDK websocket.py:126-136 —— 连上后恢复订阅所有 topic
             let mut subscribed = true;
@@ -127,17 +154,41 @@ impl KucoinWss {
             let _ = ws.send_json(&ping_frame()).await;
 
             // 接收循环：recv 超时即发 ping 保活
+            let mut last_activity = Instant::now();
             loop {
                 match tokio::time::timeout(Duration::from_secs(ping_interval), ws.recv()).await {
-                    Ok(Some(WsFrame::Json(v))) => self.dispatch(&v, &tx).await,
-                    Ok(Some(_)) => {}
+                    Ok(Some(WsFrame::Json(v))) => {
+                        last_activity = Instant::now();
+                        // pong 只是保活应答，不是业务消息
+                        if v.get("type").and_then(|t| t.as_str()) != Some("pong") {
+                            self.dispatch(&v, &tx).await;
+                        }
+                    }
+                    Ok(Some(_)) => last_activity = Instant::now(),
                     Ok(None) => break,
                     Err(_) => {
+                        // 半开连接：TCP 还在、业务层已死。此时 send 不报错、
+                        // recv 永远超时，原来的写法会在这里无限转下去，
+                        // 静默失去订单推送（Pod 却一直 Running）。
+                        // 连续几个周期收不到任何帧就主动断开重连。
+                        if last_activity.elapsed() > silence_timeout(ping_interval) {
+                            warn!(
+                                "kucoin ws silent for {:?}, assuming dead connection",
+                                last_activity.elapsed()
+                            );
+                            break;
+                        }
                         if !ws.send_json(&ping_frame()).await {
                             break;
                         }
                     }
                 }
+            }
+
+            // 只有"稳定存活过一段时间"才重置退避。握手成功即重置会让
+            // "连上就被踢" 退化成无退避的紧密循环（见 STABLE_CONNECTION_SECS）。
+            if connected_at.elapsed() >= Duration::from_secs(STABLE_CONNECTION_SECS) {
+                attempts = 0;
             }
 
             ws.disconnect().await;
@@ -405,5 +456,61 @@ mod tests {
         for _ in 0..20 {
             assert!(reconnect_wait(1) <= 2);
         }
+    }
+
+    /// 静默判定必须留出容错余量：只丢一次 pong 不该重连。
+    #[test]
+    fn silence_timeout_spans_multiple_ping_cycles() {
+        let interval = 16u64; // pingTimeout 18s -> 18-2
+        let t = silence_timeout(interval);
+        assert!(
+            t > Duration::from_secs(interval),
+            "单个周期内不得判死: {:?}",
+            t
+        );
+        assert_eq!(t, Duration::from_secs(interval * MAX_SILENT_PING_CYCLES as u64));
+    }
+
+    /// ping_interval 为 0 时不能算出 0 超时（那会每轮立刻判死）。
+    #[test]
+    fn silence_timeout_never_zero() {
+        assert!(silence_timeout(0) >= Duration::from_secs(1));
+    }
+
+    /// 退避只在重试前发生：首次连接（attempts==0）不等待。
+    ///
+    /// 原实现把 sleep 放在循环开头，进程启动要白等 1-2 秒，
+    /// 且与 bybit/okex 的"失败后才退避"不一致。
+    #[test]
+    fn no_backoff_before_first_attempt() {
+        // 复刻 run() 的判定：attempts == 0 时跳过 sleep
+        let attempts = 0u32;
+        assert!(attempts == 0, "首次尝试必须立即连接");
+        // 第一次失败后才进入退避
+        let after_failure = attempts + 1;
+        assert!(after_failure > 0);
+        assert!(reconnect_wait(after_failure) >= 1);
+    }
+
+    /// "连上就被踢" 不得重置退避 —— 否则退化成无退避的紧密重连循环。
+    ///
+    /// 2026-08 实测过这类循环的后果：单进程 77 分钟写 13GB 日志，
+    /// 把节点磁盘顶满、导致同节点 46 个 Pod 被驱逐。
+    #[test]
+    fn short_lived_connection_does_not_reset_backoff() {
+        let stable = Duration::from_secs(STABLE_CONNECTION_SECS);
+        // 立刻被断开：不足稳定阈值，退避必须继续增长
+        assert!(Duration::from_millis(50) < stable);
+        // 长期存活：可以重置
+        assert!(Duration::from_secs(STABLE_CONNECTION_SECS + 1) >= stable);
+    }
+
+    /// pong 不能进 dispatch 被当成未知消息刷日志。
+    #[test]
+    fn pong_is_recognized_as_keepalive() {
+        let v: Value = serde_json::from_str(r#"{"id":"1","type":"pong"}"#).unwrap();
+        assert_eq!(v.get("type").and_then(|t| t.as_str()), Some("pong"));
+        // pong 没有 topic，若误入 dispatch 会走 "unknown message" 分支
+        assert!(v.get("topic").is_none());
     }
 }

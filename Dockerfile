@@ -1,4 +1,7 @@
-FROM rust:1.83-slim AS builder
+# 编译器版本刻意用滚动 tag: Cargo.lock 里的传递依赖 (toml_edit / icu_* 等)
+# 会不断上抬 MSRV，锁死具体版本只会在下次 cargo update 后再炸一遍
+# (1.83 就挂在 toml_edit-0.25 的 manifest 上)。
+FROM rust:1-slim AS builder
 
 RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 

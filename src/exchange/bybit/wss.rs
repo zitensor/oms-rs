@@ -14,8 +14,17 @@ use crate::exchange::ws::{WsClient, WsFrame};
 
 /// client.py:131 —— recv 超时 1s，用于驱动 23:30 检查
 const RECV_TIMEOUT_SECS: u64 = 1;
+/// 应用层保活间隔。Bybit 私有连接空闲约 60s 就会被服务端重置，
+/// 官方文档要求 20s 一次 `{"op":"ping"}`。
+const PING_INTERVAL_SECS: u64 = 20;
 /// client.py:131 —— 连接失败后 3s 重试
 const RECONNECT_WAIT_SECS: u64 = 3;
+/// 静默多久算连接已死（半开连接检测）。
+///
+/// 取 3 个 ping 周期：容忍 2 次丢包，再多就不该继续等了。
+/// 只看"有没有收到任何帧"而不是专门盯 pong —— 正常收着订单推送就说明
+/// 链路是活的，没必要因为 pong 丢一次就重连。
+const SILENCE_TIMEOUT_SECS: u64 = PING_INTERVAL_SECS * 3;
 
 /// utils.py:110-114
 ///
@@ -131,6 +140,8 @@ impl BybitWss {
             }
 
             // 接收循环
+            let mut last_ping = tokio::time::Instant::now();
+            let mut last_activity = tokio::time::Instant::now();
             loop {
                 let recv = tokio::time::timeout(
                     Duration::from_secs(RECV_TIMEOUT_SECS),
@@ -140,6 +151,7 @@ impl BybitWss {
 
                 match recv {
                     Ok(Some(frame)) => {
+                        last_activity = tokio::time::Instant::now();
                         if let WsFrame::Json(v) = frame {
                             self.dispatch(&v, &tx);
                         }
@@ -149,6 +161,30 @@ impl BybitWss {
                     // client.py:137-149 —— 每天 23:30 后主动断一次连接。
                     // 保留该行为：Bybit 私有连接长期不断会累积状态异常。
                     Err(_) => {
+                        // 半开连接检测：TCP 还在、业务层已死时 send 不报错、
+                        // recv 永远超时，原来的写法会在这里无限转下去，
+                        // 静默失去订单推送（Pod 却一直 Running、日志也不报错）。
+                        // pong 会走上面的 Ok(Some) 分支刷新 last_activity，
+                        // 故这里只需判断"多久没收到任何帧"。
+                        if last_activity.elapsed() > Duration::from_secs(SILENCE_TIMEOUT_SECS) {
+                            warn!(
+                                "bybit ws silent for {:?}, assuming dead connection",
+                                last_activity.elapsed()
+                            );
+                            break;
+                        }
+                        // 保活。Python 版靠 websockets 库自动发协议级 ping
+                        // (默认 20s)，而 tokio-tungstenite 不会自动发 ——
+                        // 移植时漏了这层，导致 Bybit 每 60s 就以
+                        // "Connection reset without closing handshake" 踢掉连接。
+                        // 重连期间的订单推送会整段丢失（撤单/成交回报收不到）。
+                        if last_ping.elapsed() >= Duration::from_secs(PING_INTERVAL_SECS) {
+                            if !ws.send_json(&json!({"op": "ping"})).await {
+                                break;
+                            }
+                            last_ping = tokio::time::Instant::now();
+                        }
+
                         let now = chrono::Local::now();
                         let (h, m) = (
                             now.format("%H").to_string().parse::<u32>().unwrap_or(0),
@@ -177,6 +213,11 @@ impl BybitWss {
     fn dispatch(&self, msg: &Value, tx: &mpsc::UnboundedSender<OrderUpdate>) {
         if msg.get("success").is_some() {
             info!("Success: {}", msg);
+            return;
+        }
+        // pong 应答没有 success 字段，走到下面会被记成 ERROR unknown message ——
+        // 每 20s 刷一条假错误，真问题会被淹掉。
+        if msg.get("op").and_then(|v| v.as_str()) == Some("pong") {
             return;
         }
         let Some(topic) = msg.get("topic").and_then(|v| v.as_str()) else {
@@ -308,5 +349,34 @@ mod tests {
         assert!(before_reset_time(0, 29));
         assert!(!before_reset_time(0, 30));
         assert!(!before_reset_time(12, 0));
+    }
+
+    /// pong 不是订单消息，也不是错误。
+    ///
+    /// Bybit 私有连接空闲 60s 就会被服务端重置（实测 "Connection reset
+    /// without closing handshake"），必须每 20s 发一次 `{"op":"ping"}` ——
+    /// 而它的应答没有 success 字段，若不识别就会每 20s 刷一条
+    /// "ERROR unknown message"，把真错误淹掉。
+    #[test]
+    fn pong_is_not_an_error() {
+        let raw = r#"{"op":"pong","args":["1786883982311"],"conn_id":"c1"}"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        // pong 既无 success 也无 topic —— 断言它不会被当成订单消息
+        assert!(v.get("success").is_none());
+        assert!(v.get("topic").is_none());
+        assert_eq!(v.get("op").and_then(|x| x.as_str()), Some("pong"));
+        assert!(format_wss_order_info(&v).is_none());
+    }
+
+    /// 半开连接：TCP 活着但业务层已死。send 不报错、recv 永远超时，
+    /// 若不检测会在接收循环里无限转下去，静默失去订单推送
+    /// （Pod 仍 Running、日志也不报错，是最难发现的一类故障）。
+    #[test]
+    fn silence_timeout_spans_multiple_ping_cycles() {
+        assert!(
+            SILENCE_TIMEOUT_SECS > PING_INTERVAL_SECS,
+            "单个 ping 周期内不得判死，否则丢一次 pong 就重连"
+        );
+        assert_eq!(SILENCE_TIMEOUT_SECS, PING_INTERVAL_SECS * 3);
     }
 }

@@ -13,14 +13,26 @@ use crate::protocol::{gen_msg_error, gen_msg_update, ClientRequest};
 
 /// orderService.py:439-441
 ///
-/// `client_order_id = strategy + '_' + 微秒时间戳后 12 位`
+/// `client_order_id = strategy + 微秒时间戳后 12 位`
+///
+/// **与 Python 版的差异**：Python 用 `strategy + '_' + tail`，但 OKX 的
+/// `clOrdId` 只接受字母与数字，带下划线会被 51000 "Parameter clOrdId error"
+/// 整单拒掉（Python 版同样有这个缺陷，只是它的 OKX 路径没被真正跑过）。
+///
+/// 清洗必须放在**生成处**而不是 OKX adapter 里：client_order_id 是
+/// id_card_pack 的主键，也是私有 WS 回报里 clOrdId 的反查依据。若只在下单时
+/// 临时改写，交易所回报的 id 就映射不回本地订单 —— 成交回报会全部对不上号。
 ///
 /// 注意：Bybit/KuCoin 的 ExchWorker 覆写了 `generate_client_order_id` 返回
 /// `cid{ts}`，但 orderService 从不调用它，实际生效的是这里的格式。
 pub fn gen_client_order_id(strategy: &str, now_micros: i64) -> String {
     let s = now_micros.to_string();
     let tail = if s.len() > 12 { &s[s.len() - 12..] } else { &s };
-    format!("{}_{}", strategy, tail)
+    let name: String = strategy.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    // OKX 上限 32 字符；时间戳尾段必须完整保留（它才是唯一性来源），
+    // 故截断策略名而非结果。
+    let max_name = 32usize.saturating_sub(tail.len());
+    format!("{}{}", &name[..name.len().min(max_name)], tail)
 }
 
 impl<S: ClientSink> OmsCore<S> {
@@ -306,22 +318,52 @@ mod tests {
     fn client_order_id_keeps_last_12_digits() {
         // orderService.py 注释里的例子：1745813731288474 (16 位)
         let id = gen_client_order_id("StMakerDepth", 1745813731288474);
-        assert_eq!(id, "StMakerDepth_813731288474");
-        // 尾部恰好 12 位
-        assert_eq!(id.rsplit('_').next().unwrap().len(), 12);
+        assert_eq!(id, "StMakerDepth813731288474");
+        // 时间戳尾段必须完整保留：它是唯一性的唯一来源
+        assert!(id.ends_with("813731288474"));
     }
 
     #[test]
     fn client_order_id_handles_short_timestamp() {
         let id = gen_client_order_id("S", 12345);
-        assert_eq!(id, "S_12345");
+        assert_eq!(id, "S12345");
     }
 
     #[test]
     fn client_order_id_with_empty_strategy() {
-        // strategy 缺省为空串，Python 会生成 "_813731288474"
         let id = gen_client_order_id("", 1745813731288474);
-        assert_eq!(id, "_813731288474");
+        assert_eq!(id, "813731288474");
+    }
+
+    /// OKX 的 clOrdId 只允许字母与数字，出现下划线会被 51000
+    /// "Parameter clOrdId error" 整单拒掉（实测 demo 盘下单失败）。
+    #[test]
+    fn client_order_id_is_alphanumeric_for_okx() {
+        for strategy in ["St_Maker-Depth", "qts_crossex_btc", "a.b c", "策略"] {
+            let id = gen_client_order_id(strategy, 1745813731288474);
+            assert!(
+                id.chars().all(|c| c.is_ascii_alphanumeric()),
+                "{strategy:?} 生成了非字母数字的 clOrdId: {id}"
+            );
+            assert!(!id.is_empty());
+        }
+    }
+
+    /// OKX 限制 clOrdId 最长 32 字符；超长同样报 51000。
+    #[test]
+    fn client_order_id_respects_okx_length_limit() {
+        let id = gen_client_order_id(&"S".repeat(80), 1745813731288474);
+        assert!(id.len() <= 32, "长度 {} 超过 OKX 上限", id.len());
+        // 截断的是策略名，不是时间戳
+        assert!(id.ends_with("813731288474"));
+    }
+
+    /// 同一策略连续下单必须拿到不同的 id，否则会被判重复委托。
+    #[test]
+    fn client_order_id_unique_across_timestamps() {
+        let a = gen_client_order_id("qts_crossex_btc", 1745813731288474);
+        let b = gen_client_order_id("qts_crossex_btc", 1745813731288475);
+        assert_ne!(a, b);
     }
 
     #[test]

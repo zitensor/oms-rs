@@ -175,7 +175,10 @@ async fn create_order_success_emits_single_update() {
     assert!(h.sink.of_type(MSG_TYPE_ERROR).is_empty());
 }
 
-/// client_order_id 格式：{strategy}_{微秒后12位}
+/// client_order_id 格式：{strategy}{微秒后12位}
+///
+/// 不含下划线是刻意的：OKX 的 clOrdId 只接受字母数字，带下划线会被
+/// 51000 "Parameter clOrdId error" 整单拒掉。
 #[tokio::test]
 async fn create_order_uses_strategy_prefixed_client_order_id() {
     let mock = MockAdapter::new().push_create(CreateBehavior::Ok("e1".into()));
@@ -188,8 +191,13 @@ async fn create_order_uses_strategy_prefixed_client_order_id() {
     let g = calls.lock().unwrap();
     assert_eq!(g.creates.len(), 1);
     let cid = &g.creates[0].client_order_id;
-    assert!(cid.starts_with("StMakerDepth_"), "got {}", cid);
-    assert_eq!(cid.rsplit('_').next().unwrap().len(), 12);
+    assert!(cid.starts_with("StMakerDepth"), "got {}", cid);
+    assert!(
+        cid.chars().all(|c| c.is_ascii_alphanumeric()),
+        "clOrdId 必须是纯字母数字, got {cid}"
+    );
+    // 时间戳尾段完整保留（唯一性来源）
+    assert_eq!(cid.trim_start_matches("StMakerDepth").len(), 12);
     // 价格/数量原样透传给交易所
     assert_eq!(g.creates[0].price, "60261.55");
     assert_eq!(g.creates[0].size, "0.003320");

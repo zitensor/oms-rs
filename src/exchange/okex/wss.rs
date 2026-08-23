@@ -19,6 +19,13 @@ const RECV_TIMEOUT_SECS: u64 = 25;
 /// 重连间隔。Python 版是 `continue` 立即重连（utils.py:416-420），
 /// 那样在持续失败时会打满 CPU，这里加 3s 退避。
 const RECONNECT_WAIT_SECS: u64 = 3;
+/// 等 login 应答的上限。OKX 正常在数十毫秒内返回；等不到说明连接有问题，
+/// 重连比继续等更快恢复。
+const LOGIN_TIMEOUT_SECS: u64 = 10;
+/// 静默多久算连接已死（半开连接检测）。
+///
+/// RECV_TIMEOUT_SECS 是 25s（超时即发 ping），取 3 个周期容忍 2 次丢包。
+const SILENCE_TIMEOUT_SECS: u64 = RECV_TIMEOUT_SECS * 3;
 
 /// utils.py:130-134
 ///
@@ -167,6 +174,16 @@ impl OkexWss {
                 tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
                 continue;
             }
+            // 必须**等 login 应答**再订阅。Python 版在两者之间有一次
+            // `res = await ws.recv()`（utils.py:390），移植时漏掉了这一步：
+            // OKX 会用 60011 "Please log in" 拒掉抢跑的 subscribe，而这里没有
+            // 重试逻辑 —— 结果是连接看着正常、login 也成功，但订单频道从未订上，
+            // 成交推送永远收不到（静默失效，最危险的一类）。
+            if !self.await_login(&mut ws).await {
+                ws.disconnect().await;
+                tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
+                continue;
+            }
             let sub = self.subscribe_frame();
             info!(
                 "subscribe order update {} to url [{}]",
@@ -178,19 +195,34 @@ impl OkexWss {
                 continue;
             }
 
+            let mut last_activity = tokio::time::Instant::now();
             loop {
                 match tokio::time::timeout(Duration::from_secs(RECV_TIMEOUT_SECS), ws.recv()).await {
-                    Ok(Some(WsFrame::Json(v))) => self.dispatch(&v, &tx),
+                    Ok(Some(WsFrame::Json(v))) => {
+                        last_activity = tokio::time::Instant::now();
+                        self.dispatch(&v, &tx);
+                    }
                     // utils.py:61-62 —— "pong" 是纯文本，不是 JSON
                     Ok(Some(WsFrame::Text(t))) => {
+                        last_activity = tokio::time::Instant::now();
                         if t != "pong" {
                             info!("okex ws text frame: {}", t);
                         }
                     }
-                    Ok(Some(WsFrame::Other)) => {}
+                    Ok(Some(WsFrame::Other)) => last_activity = tokio::time::Instant::now(),
                     Ok(None) => break,
                     // utils.py:401-408 —— 超时发 ping 保活
                     Err(_) => {
+                        // 半开连接检测：TCP 还在、业务层已死时 send_text 不报错、
+                        // recv 永远超时，原来的写法会在这里无限转下去，
+                        // 静默失去订单推送（Pod 却一直 Running、日志也不报错）。
+                        if last_activity.elapsed() > Duration::from_secs(SILENCE_TIMEOUT_SECS) {
+                            warn!(
+                                "okex ws silent for {:?}, assuming dead connection",
+                                last_activity.elapsed()
+                            );
+                            break;
+                        }
                         if !ws.send_text("ping").await {
                             break;
                         }
@@ -201,6 +233,42 @@ impl OkexWss {
             ws.disconnect().await;
             warn!("okex private ws disconnected, reconnecting");
             tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
+        }
+    }
+
+    /// 等 login 应答，返回是否登录成功。
+    ///
+    /// OKX 的 login 应答是 `{"event":"login","code":"0"}`；失败是
+    /// `{"event":"error",...}`。登录前不会有业务推送，故这里把中间收到的其他帧
+    /// 直接丢弃即可。超时按失败处理并触发重连 —— 挂在这里等下去比重连更糟，
+    /// 那会让订单频道永久不可用。
+    async fn await_login(&self, ws: &mut WsClient) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(LOGIN_TIMEOUT_SECS);
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                error!("okex ws login timed out");
+                return false;
+            }
+            match tokio::time::timeout(remain, ws.recv()).await {
+                Ok(Some(WsFrame::Json(v))) => match v.get("event").and_then(|e| e.as_str()) {
+                    Some("login") => {
+                        info!("okex ws login ok: {}", v);
+                        return true;
+                    }
+                    Some("error") => {
+                        error!("okex ws login failed: {}", v);
+                        return false;
+                    }
+                    _ => {}
+                },
+                Ok(Some(_)) => {}
+                Ok(None) => return false,
+                Err(_) => {
+                    error!("okex ws login timed out");
+                    return false;
+                }
+            }
         }
     }
 
@@ -374,5 +442,16 @@ mod tests {
         assert_eq!(subtract_str("", ""), "0");
         assert_eq!(subtract_str("5", ""), "5");
         assert_eq!(subtract_str("bad", "1"), "-1");
+    }
+
+    /// 半开连接检测：TCP 活着但业务层已死时，send_text 不报错、
+    /// recv 永远超时，若不检测会无限转下去并静默失去订单推送。
+    #[test]
+    fn silence_timeout_spans_multiple_recv_cycles() {
+        assert!(
+            SILENCE_TIMEOUT_SECS > RECV_TIMEOUT_SECS,
+            "单个 recv 周期内不得判死"
+        );
+        assert_eq!(SILENCE_TIMEOUT_SECS, RECV_TIMEOUT_SECS * 3);
     }
 }
