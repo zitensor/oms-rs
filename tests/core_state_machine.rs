@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use oms_rs::constants::*;
 use oms_rs::core::{CaptureSink, CoreEvent, OmsCore};
+use oms_rs::exchange::binance::wss::normalize_ws_order as normalize_binance_ws_order;
 use oms_rs::exchange::mock::{CreateBehavior, MockAdapter};
 use oms_rs::exchange::types::{CancelOutcome, OrderUpdate};
 use oms_rs::exchange::Adapter;
@@ -203,6 +204,52 @@ async fn create_order_uses_strategy_prefixed_client_order_id() {
     assert_eq!(g.creates[0].size, "0.003320");
 }
 
+/// Binance 私有流事件必须经过同一 CoreEvent 路径，并输出 broker.py 所需的
+/// 8 个字段；交易所适配器不得直接向策略连接发送自定义消息。
+#[tokio::test]
+async fn binance_fill_uses_common_strategy_wire_protocol() {
+    let mock = MockAdapter::new().push_create(CreateBehavior::Ok("28".into()));
+    let calls = mock.calls();
+    let mut h = harness(mock);
+
+    h.client(create_msg("binance-s1"));
+    h.drain_rest().await;
+    h.sink.clear();
+
+    let cid = calls.lock().unwrap().creates[0].client_order_id.clone();
+    let raw = json!({
+        "e": "executionReport",
+        "E": 1720021102482i64,
+        "s": "BTCUSDT",
+        "c": cid,
+        "S": "BUY",
+        "o": "LIMIT",
+        "f": "GTC",
+        "q": "0.003320",
+        "p": "60261.55",
+        "X": "FILLED",
+        "i": 28,
+        "z": "0.003320",
+        "Z": "199.76108000",
+        "T": 1720021102481i64
+    });
+    let update = normalize_binance_ws_order(&raw, "spot").unwrap();
+    h.exchange(update);
+
+    let messages = h.sink.of_type(ORDER_UPDATE);
+    assert_eq!(messages.len(), 1, "got {:?}", h.sink.messages());
+    let data = messages[0]["data"].as_object().unwrap();
+    assert_eq!(data.len(), 8, "strategy protocol field count changed");
+    assert_eq!(data["strategy_order_id"], "binance-s1");
+    assert_eq!(data["exchange_oid"], "28");
+    assert_eq!(data["session_id"], "131317");
+    assert_eq!(data["executed_size"], "0.003320");
+    assert_eq!(data["avg_price"], "60169.00");
+    assert_eq!(data["state"], STATE_CLOSED);
+    assert!(data["executed_val"].is_string());
+    assert!(data["last_update_time"].is_i64());
+}
+
 /// orderService.py:583-600 —— 下单失败发两条消息：error + internal_closed 的 update
 #[tokio::test]
 async fn create_order_failure_emits_error_then_internal_closed() {
@@ -284,6 +331,32 @@ async fn cancel_success_emits_order_update_not_cancel_msg() {
         h.sink.messages()
     );
     assert_eq!(h.sink.of_type(ORDER_UPDATE).len(), 1);
+}
+
+/// OKX 私有 WS 可能先推送 closed，随后 REST 才返回撤单成功。
+/// 两条通道确认的是同一状态，策略端只能收到一次 closed。
+#[tokio::test]
+async fn ws_closed_before_cancel_rest_response_is_deduplicated() {
+    let mock = MockAdapter::new()
+        .push_create(CreateBehavior::Ok("e1".into()))
+        .push_cancel(CancelOutcome::success("e1".into(), "c1".into()));
+    let calls = mock.calls();
+    let mut h = harness(mock);
+
+    h.client(create_msg("s1"));
+    h.drain_rest().await;
+    let cid = calls.lock().unwrap().creates[0].client_order_id.clone();
+    h.sink.clear();
+
+    // 发起撤单但暂不消费 REST 回执，先注入私有 WS 的 closed。
+    h.client(cancel_msg("s1"));
+    h.exchange(update("e1", &cid, STATE_CLOSED, "0", "0"));
+    h.drain_rest().await;
+
+    let updates = h.sink.of_type(ORDER_UPDATE);
+    assert_eq!(updates.len(), 1, "got {:?}", h.sink.messages());
+    assert_eq!(updates[0]["data"]["state"], STATE_CLOSED);
+    assert!(h.sink.of_type(MSG_TYPE_ERROR).is_empty());
 }
 
 /// orderService.py:523-551 —— 撤单失败要发 update + error，并重新查单
@@ -523,7 +596,8 @@ async fn ws_push_before_rest_response_is_not_clobbered() {
     h.drain_rest().await;
 
     let ups = h.sink.of_type(ORDER_UPDATE);
-    // 最后一条状态必须仍是 closed，不能被 REST 回执覆盖成 open
+    // WS 已经发送过终态，REST 对相同订单号只能作为幂等确认，不能再发消息。
+    assert_eq!(ups.len(), 1, "got {:?}", h.sink.messages());
     let last = ups.last().unwrap();
     assert_eq!(
         last["data"]["state"], STATE_CLOSED,

@@ -35,6 +35,13 @@ pub const PRODUCT_BYBIT_SPOT_MARGIN: &str = "margin";
 pub const PRODUCT_KUCOIN_SPOT: &str = "spot";
 pub const PRODUCT_KUCOIN_FUT: &str = "fut";
 
+// ── Binance 产品类型 (constants.py:20-30) ──────────────────────────
+pub const PRODUCT_BINANCE_SPOT: &str = "spot";
+/// USDⓈ-M perpetual/futures，Python 版命名为 swap。
+pub const PRODUCT_BINANCE_SWAP: &str = "swap";
+/// COIN-M delivery/perpetual，Python 版命名为 fut。
+pub const PRODUCT_BINANCE_FUT: &str = "fut";
+
 // ── OKEX 产品类型 (constants.py:20-25) ───────────────────────────────
 //
 // 配置里的 product_type 用框架的通用命名，需映射成 OKX 的 instType。

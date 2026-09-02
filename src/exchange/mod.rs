@@ -8,6 +8,7 @@ pub mod http;
 pub mod types;
 pub mod ws;
 
+pub mod binance;
 pub mod bybit;
 pub mod kucoin;
 pub mod okex;
@@ -45,6 +46,7 @@ pub trait ExchangeAdapter: Send + Sync {
 /// 静态分发，避免 Box<dyn> 的动态开销与生命周期噪音
 pub enum Adapter {
     Bybit(bybit::BybitAdapter),
+    Binance(binance::BinanceAdapter),
     Kucoin(kucoin::KucoinAdapter),
     Okex(okex::OkexAdapter),
     /// 集成测试用的可编程假 adapter
@@ -57,6 +59,7 @@ impl ExchangeAdapter for Adapter {
     async fn create_order(&self, order: &Order) -> Result<String, AdapterError> {
         match self {
             Adapter::Bybit(a) => a.create_order(order).await,
+            Adapter::Binance(a) => a.create_order(order).await,
             Adapter::Kucoin(a) => a.create_order(order).await,
             Adapter::Okex(a) => a.create_order(order).await,
             #[cfg(any(test, feature = "test-util"))]
@@ -67,6 +70,7 @@ impl ExchangeAdapter for Adapter {
     async fn cancel_order(&self, req: &CancelRequest) -> CancelOutcome {
         match self {
             Adapter::Bybit(a) => a.cancel_order(req).await,
+            Adapter::Binance(a) => a.cancel_order(req).await,
             Adapter::Kucoin(a) => a.cancel_order(req).await,
             Adapter::Okex(a) => a.cancel_order(req).await,
             #[cfg(any(test, feature = "test-util"))]
@@ -77,6 +81,7 @@ impl ExchangeAdapter for Adapter {
     async fn get_order_info(&self, exchange_order_id: &str, symbol: &str) -> Option<OrderUpdate> {
         match self {
             Adapter::Bybit(a) => a.get_order_info(exchange_order_id, symbol).await,
+            Adapter::Binance(a) => a.get_order_info(exchange_order_id, symbol).await,
             Adapter::Kucoin(a) => a.get_order_info(exchange_order_id, symbol).await,
             Adapter::Okex(a) => a.get_order_info(exchange_order_id, symbol).await,
             #[cfg(any(test, feature = "test-util"))]
@@ -87,6 +92,7 @@ impl ExchangeAdapter for Adapter {
     fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>) {
         match self {
             Adapter::Bybit(a) => a.spawn_order_update_stream(tx),
+            Adapter::Binance(a) => a.spawn_order_update_stream(tx),
             Adapter::Kucoin(a) => a.spawn_order_update_stream(tx),
             Adapter::Okex(a) => a.spawn_order_update_stream(tx),
             #[cfg(any(test, feature = "test-util"))]
@@ -102,11 +108,12 @@ impl ExchangeAdapter for Adapter {
 pub async fn build_adapter(cfg: &OmsConfig) -> Result<Adapter, String> {
     match cfg.exchange.to_lowercase().as_str() {
         "bybit" => Ok(Adapter::Bybit(bybit::BybitAdapter::new(cfg)?)),
+        "binance" => Ok(Adapter::Binance(binance::BinanceAdapter::new(cfg)?)),
         "kucoin" => Ok(Adapter::Kucoin(kucoin::KucoinAdapter::new(cfg).await?)),
         // constants.py 里 EX_NAME_OKX = 'OKEX'，两种拼写都接受
         "okex" | "okx" => Ok(Adapter::Okex(okex::OkexAdapter::new(cfg).await?)),
         other => Err(format!(
-            "unsupported exchange: {} (supported: bybit, kucoin, okex)",
+            "unsupported exchange: {} (supported: bybit, binance, kucoin, okex)",
             other
         )),
     }

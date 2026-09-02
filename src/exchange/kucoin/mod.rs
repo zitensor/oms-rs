@@ -44,7 +44,9 @@ impl KucoinAdapter {
 
         // client.py:731 —— 合约面值表，交易所可能更新，暂不做动态刷新
         let symbol_info = if market == Market::Fut {
-            SymbolInfo::fetch(crate::config::REST_API_FUT_KUCOIN).await
+            SymbolInfo::fetch(crate::config::REST_API_FUT_KUCOIN)
+                .await
+                .map_err(|e| format!("cannot initialize KuCoin contract multipliers: {}", e))?
         } else {
             SymbolInfo::default()
         };
@@ -62,7 +64,10 @@ impl KucoinAdapter {
 
         // client.py:314 —— 合约要预热持仓
         if market == Market::Fut {
-            let positions = rest.fetch_positions().await;
+            let positions = rest
+                .fetch_positions()
+                .await
+                .map_err(|e| format!("cannot initialize KuCoin positions: {}", e))?;
             *rest.positions.write().await = positions;
         }
 

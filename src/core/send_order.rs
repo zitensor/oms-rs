@@ -166,11 +166,31 @@ impl<S: ClientSink> OmsCore<S> {
         //
         // 已经有 exchange_id 说明 WS 推送先到并已处理过，此处直接丢弃返回，
         // 否则会把已经推进的状态覆盖回去。
-        if self.oid_card_pack.has_exchange_id(&client_order_id) {
-            error!(
-                "Connection:{:?}[CreateOrderRestResponse][{}]:{}, client_order_id {} exchange_order_id {}",
-                conn_key, sid, ERR_ORDER_CLIENT_ID_DUP, client_order_id, exchange_order_id
-            );
+        if let Some(known_exchange_order_id) = self
+            .oid_card_pack
+            .get_exchange_id(&client_order_id)
+            .map(str::to_owned)
+        {
+            if known_exchange_order_id == exchange_order_id {
+                // OKX 等交易所可能先通过私有 WS 推送 open，再返回 REST
+                // 下单回执。同一组 client_order_id / exchange_order_id 只是
+                // 两条通道对同一订单的确认，必须幂等合并，不能误报重复单。
+                info!(
+                    "Connection:{:?}[CreateOrderRestResponse][{}]: duplicate acknowledgement ignored, client_order_id {} exchange_order_id {}",
+                    conn_key, sid, client_order_id, exchange_order_id
+                );
+            } else {
+                // 同一个 client_order_id 对应不同的交易所订单号才是真异常。
+                error!(
+                    "Connection:{:?}[CreateOrderRestResponse][{}]:{}, client_order_id {} known_exchange_order_id {} response_exchange_order_id {}",
+                    conn_key,
+                    sid,
+                    ERR_ORDER_CLIENT_ID_DUP,
+                    client_order_id,
+                    known_exchange_order_id,
+                    exchange_order_id
+                );
+            }
             return;
         }
 
@@ -270,6 +290,16 @@ impl<S: ClientSink> OmsCore<S> {
             // Python 原本要发 gen_msg_cancel，但注释掉了：那会让 client
             // 直接 close order 而丢失最终成交情况。改发 order_update。
             if let Some(o) = &snapshot {
+                // 私有 WS 可能先于 REST 撤单回执把订单推进到 closed。
+                // 终态已经由 on_exchange_update 推给策略，此处只把 REST
+                // 回执视为幂等确认，避免再发送一条完全相同的 closed。
+                if o.is_completed() {
+                    info!(
+                        "Connection:{:?}[CancelOrderRestResponse][{}]: terminal state {} already delivered by exchange update, duplicate acknowledgement ignored",
+                        conn_key, sid, o.state
+                    );
+                    return;
+                }
                 let m = update_msg_from_order(&sid, o, None);
                 self.send_to_client(&conn_key, &m);
             }

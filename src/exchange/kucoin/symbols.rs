@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use rust_decimal::Decimal;
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::info;
 
 /// client.py:286 —— reduceOnly 判定阈值
 pub const RO_THRESHOLD: f64 = 2000.0;
@@ -23,34 +23,59 @@ pub struct SymbolInfo {
 
 impl SymbolInfo {
     /// common_api.py:23-40 —— GET /api/v1/contracts/active
-    pub async fn fetch(base_url: &str) -> Self {
+    ///
+    /// KuCoin fut 的成交均价依赖 multiplier。这里必须 fail-fast：如果启动时
+    /// 没有拿到一张完整、非空的表，继续运行会在后续查单时产生错误均价。
+    pub async fn fetch(base_url: &str) -> Result<Self, String> {
         let url = format!("{}/api/v1/contracts/active", base_url);
-        let mut units = HashMap::new();
-
-        match crate::exchange::http::client().get(&url).send().await {
-            Ok(resp) => match resp.json::<Value>().await {
-                Ok(body) => {
-                    if let Some(list) = body.get("data").and_then(|d| d.as_array()) {
-                        for item in list {
-                            let Some(symbol) = item.get("symbol").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            // multiplier 是 JSON number，转 Decimal 时经字符串以免丢精度
-                            if let Some(m) = item.get("multiplier") {
-                                if let Some(d) = json_to_decimal(m) {
-                                    units.insert(symbol.to_string(), d);
-                                }
-                            }
-                        }
-                    }
-                    info!("Loaded {} kucoin contract units", units.len());
-                }
-                Err(e) => warn!("Cannot parse contracts/active: {}", e),
-            },
-            Err(e) => warn!("Cannot fetch contracts/active: {}", e),
+        let resp = crate::exchange::http::client()
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("cannot fetch contracts/active: {}", e))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("cannot read contracts/active response: {}", e))?;
+        if !status.is_success() {
+            return Err(format!("contracts/active returned {}: {}", status, text));
         }
 
-        Self { units }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("cannot parse contracts/active: {}: {}", e, text))?;
+        Self::from_response(&body)
+    }
+
+    fn from_response(body: &Value) -> Result<Self, String> {
+        if body.get("code").and_then(|v| v.as_str()) != Some("200000") {
+            return Err(format!("contracts/active returned failure: {}", body));
+        }
+        let list = body
+            .get("data")
+            .and_then(|d| d.as_array())
+            .ok_or_else(|| format!("contracts/active data is not an array: {}", body))?;
+        if list.is_empty() {
+            return Err("contracts/active returned an empty contract list".to_string());
+        }
+
+        let mut units = HashMap::with_capacity(list.len());
+        for item in list {
+            let symbol = item
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("contract is missing symbol: {}", item))?;
+            let multiplier = item
+                .get("multiplier")
+                .and_then(json_to_decimal)
+                .filter(|v| *v > Decimal::ZERO)
+                .ok_or_else(|| format!("contract {} has invalid multiplier: {}", symbol, item))?;
+            units.insert(symbol.to_string(), multiplier);
+        }
+
+        info!("Loaded {} kucoin contract units", units.len());
+        Ok(Self { units })
     }
 
     pub fn unit(&self, symbol: &str) -> Option<Decimal> {
@@ -88,20 +113,28 @@ pub struct PositionTable {
 
 impl PositionTable {
     /// client.py:352-365 —— 只收 marginMode == "CROSS" 的仓位
-    pub fn from_positions(list: &[Value]) -> Self {
+    pub fn from_positions(list: &[Value]) -> Result<Self, String> {
         let mut values = HashMap::new();
         for p in list {
-            if p.get("marginMode").and_then(|v| v.as_str()) != Some("CROSS") {
+            let margin_mode = p
+                .get("marginMode")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("position is missing marginMode: {}", p))?;
+            if margin_mode != "CROSS" {
                 continue;
             }
-            let Some(symbol) = p.get("symbol").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if let Some(mv) = p.get("markValue").and_then(|v| v.as_f64()) {
-                values.insert(symbol.to_string(), mv);
-            }
+            let symbol = p
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("cross position is missing symbol: {}", p))?;
+            let mark_value = p
+                .get("markValue")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("position {} has invalid markValue: {}", symbol, p))?;
+            values.insert(symbol.to_string(), mark_value);
         }
-        Self { values }
+        Ok(Self { values })
     }
 
     /// Python 用 defaultdict(float)，未知 symbol 取 0.0
@@ -170,12 +203,61 @@ mod tests {
             {"symbol":"ETHUSDTM","marginMode":"ISOLATED","markValue":123.0}
         ]"#;
         let list: Vec<Value> = serde_json::from_str(raw).unwrap();
-        let t = PositionTable::from_positions(&list);
+        let t = PositionTable::from_positions(&list).unwrap();
         assert_eq!(t.len(), 1);
         assert!((t.get("XBTUSDTM") - (-817395.35796)).abs() < 1e-6);
         // 逐仓被忽略，defaultdict 语义返回 0
         assert_eq!(t.get("ETHUSDTM"), 0.0);
         assert_eq!(t.get("NEVER_SEEN"), 0.0);
+    }
+
+    #[test]
+    fn contract_units_reject_empty_or_malformed_responses() {
+        let empty = serde_json::json!({"code":"200000","data":[]});
+        assert!(SymbolInfo::from_response(&empty).is_err());
+
+        let missing = serde_json::json!({
+            "code":"200000",
+            "data":[{"symbol":"XBTUSDTM"}]
+        });
+        assert!(SymbolInfo::from_response(&missing).is_err());
+
+        let failure = serde_json::json!({"code":"400100","msg":"bad request"});
+        assert!(SymbolInfo::from_response(&failure).is_err());
+    }
+
+    #[test]
+    fn contract_units_parse_complete_response() {
+        let body = serde_json::json!({
+            "code":"200000",
+            "data":[
+                {"symbol":"XBTUSDTM","multiplier":0.001},
+                {"symbol":"ETHUSDTM","multiplier":"0.01"}
+            ]
+        });
+        let info = SymbolInfo::from_response(&body).unwrap();
+        assert_eq!(info.len(), 2);
+        assert_eq!(info.unit("XBTUSDTM").unwrap().to_string(), "0.001");
+        assert_eq!(info.unit("ETHUSDTM").unwrap().to_string(), "0.01");
+    }
+
+    #[test]
+    fn position_table_rejects_malformed_cross_position() {
+        let missing_mark_value = serde_json::json!([
+            {"symbol":"XBTUSDTM","marginMode":"CROSS"}
+        ]);
+        assert!(PositionTable::from_positions(missing_mark_value.as_array().unwrap()).is_err());
+
+        let missing_margin_mode = serde_json::json!([
+            {"symbol":"XBTUSDTM","markValue":1.0}
+        ]);
+        assert!(PositionTable::from_positions(missing_margin_mode.as_array().unwrap()).is_err());
+    }
+
+    #[test]
+    fn empty_position_list_is_valid() {
+        let table = PositionTable::from_positions(&[]).unwrap();
+        assert!(table.is_empty());
     }
 
     #[test]

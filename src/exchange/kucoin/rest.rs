@@ -212,7 +212,9 @@ impl KucoinRest {
         let size = json_to_decimal(data.get("size").unwrap_or(&Value::Null)).unwrap_or(Decimal::ZERO);
 
         // client.py:573-579 —— avg_price 要乘 unit 折算
-        let unit = self.symbol_info.unit(symbol).unwrap_or(Decimal::ONE);
+        let unit = self.symbol_info.unit(symbol).ok_or_else(|| {
+            AdapterError::Parse(format!("missing contract multiplier for symbol {}", symbol))
+        })?;
         let filled_base = filled_size * unit;
         let avg_price = if filled_base.is_zero() {
             if !filled_value.is_zero() {
@@ -390,24 +392,18 @@ impl KucoinRest {
     }
 
     /// client.py:352-365 —— 启动预热持仓
-    pub async fn fetch_positions(&self) -> PositionTable {
+    pub async fn fetch_positions(&self) -> Result<PositionTable, String> {
         if self.market != Market::Fut {
-            return PositionTable::default();
+            return Ok(PositionTable::default());
         }
         match self.request("GET", "/api/v1/positions", &[], None).await {
             Ok(Value::Array(list)) => {
-                let t = PositionTable::from_positions(&list);
+                let t = PositionTable::from_positions(&list)?;
                 info!("Loaded {} cross positions", t.len());
-                t
+                Ok(t)
             }
-            Ok(other) => {
-                tracing::warn!("Get Position: {}", other);
-                PositionTable::default()
-            }
-            Err(e) => {
-                tracing::warn!("Get Position failed: {}", e);
-                PositionTable::default()
-            }
+            Ok(other) => Err(format!("positions response is not an array: {}", other)),
+            Err(e) => Err(format!("get positions failed: {}", e)),
         }
     }
 }

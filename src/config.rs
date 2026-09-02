@@ -7,8 +7,10 @@ use serde::Deserialize;
 // ── Bybit URL (constants.py:117-129) ─────────────────────────────────
 pub const REST_API_BYBIT: &str = "https://api.bybit.com";
 pub const WSS_API_BYBIT_PRI: &str = "wss://stream.bybit.com/v5/private";
-pub const SIMULATED_REST_API_BYBIT: &str = "https://api-testnet.bybit.com";
-pub const SIMULATED_WSS_API_BYBIT_PRI: &str = "wss://stream-testnet.bybit.com/v5/private";
+// Nacos 中的 `simulated=true` 账号来自 Bybit 主站的 Demo Trading。
+// Demo key 与 Testnet key 隔离，必须使用 api-demo / stream-demo 域名。
+pub const SIMULATED_REST_API_BYBIT: &str = "https://api-demo.bybit.com";
+pub const SIMULATED_WSS_API_BYBIT_PRI: &str = "wss://stream-demo.bybit.com/v5/private";
 
 // ── KuCoin URL (constants.py:137-138) ────────────────────────────────
 pub const REST_API_FUT_KUCOIN: &str = "https://api-futures.kucoin.com";
@@ -23,6 +25,25 @@ pub const SIMULATED_REST_API_OKEX: &str = "https://www.okx.com";
 pub const SIMULATED_WSS_API_OKEX_PRI: &str =
     "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999";
 
+// ── Binance URL (constants.py:66-84) ────────────────────────────────
+pub const REST_API_SPOT_BINANCE: &str = "https://api.binance.com";
+pub const REST_API_SWAP_BINANCE: &str = "https://fapi.binance.com";
+pub const REST_API_FUT_BINANCE: &str = "https://dapi.binance.com";
+pub const REST_API_PM_BINANCE: &str = "https://papi.binance.com";
+// Binance Demo Trading key 与旧 Spot Testnet key 隔离。
+pub const SIMULATED_REST_API_SPOT_BINANCE: &str = "https://demo-api.binance.com";
+pub const SIMULATED_REST_API_DERIVATIVES_BINANCE: &str = "https://testnet.binancefuture.com";
+
+/// Spot listenKey 已退役；现货私有流改走 WebSocket API 签名订阅。
+pub const WSS_API_SPOT_BINANCE: &str = "wss://ws-api.binance.com:443/ws-api/v3";
+pub const WSS_API_SWAP_BINANCE: &str = "wss://fstream.binance.com";
+pub const WSS_API_FUT_BINANCE: &str = "wss://dstream.binance.com";
+pub const WSS_API_PM_BINANCE: &str = "wss://fstream.binance.com/pm";
+pub const SIMULATED_WSS_API_SPOT_BINANCE: &str =
+    "wss://demo-ws-api.binance.com/ws-api/v3";
+pub const SIMULATED_WSS_API_SWAP_BINANCE: &str = "wss://stream.binancefuture.com";
+pub const SIMULATED_WSS_API_FUT_BINANCE: &str = "wss://dstream.binancefuture.com";
+
 /// 与 Python 版 `cfg` dict 一一对应。
 #[derive(Debug, Clone, Deserialize)]
 pub struct OmsConfig {
@@ -31,9 +52,9 @@ pub struct OmsConfig {
     pub port: u16,
     #[serde(default)]
     pub account: String,
-    /// "bybit" | "kucoin"
+    /// "bybit" | "kucoin" | "okex" | "binance"
     pub exchange: String,
-    /// bybit: "spot"|"linear"|"margin"；kucoin: "spot"|"fut"
+    /// bybit: spot/linear/margin；kucoin: spot/fut；binance: spot/swap/fut
     pub product_type: String,
     #[serde(default)]
     pub simulated: bool,
@@ -58,6 +79,11 @@ pub struct OmsConfig {
     /// OKEX 的 broker 返佣码，写入下单参数的 tag（okex/client.py:107-109）
     #[serde(default)]
     pub broker_code: Option<String>,
+
+    /// Binance 统一账户。Python 版在同一 binance adapter 中用此开关切换
+    /// `/papi` 的 margin/UM 端点。
+    #[serde(default)]
+    pub uni_account: bool,
 
     /// 覆盖 REST base url，缺省按 exchange + simulated 推导
     #[serde(default)]
@@ -122,6 +148,25 @@ impl OmsConfig {
                     REST_API_OKEX.to_string()
                 }
             }
+            "binance" => {
+                if self.uni_account {
+                    REST_API_PM_BINANCE.to_string()
+                } else if self.simulated {
+                    match self.product_type.as_str() {
+                        crate::constants::PRODUCT_BINANCE_SPOT => {
+                            SIMULATED_REST_API_SPOT_BINANCE.to_string()
+                        }
+                        _ => SIMULATED_REST_API_DERIVATIVES_BINANCE.to_string(),
+                    }
+                } else {
+                    match self.product_type.as_str() {
+                        crate::constants::PRODUCT_BINANCE_SPOT => REST_API_SPOT_BINANCE.to_string(),
+                        crate::constants::PRODUCT_BINANCE_SWAP => REST_API_SWAP_BINANCE.to_string(),
+                        crate::constants::PRODUCT_BINANCE_FUT => REST_API_FUT_BINANCE.to_string(),
+                        other => panic!("unsupported Binance product_type: {}", other),
+                    }
+                }
+            }
             other => panic!("unsupported exchange: {}", other),
         }
     }
@@ -137,6 +182,31 @@ impl OmsConfig {
                     SIMULATED_WSS_API_OKEX_PRI.to_string()
                 } else {
                     WSS_API_OKEX_PRI.to_string()
+                }
+            }
+            "binance" => {
+                if self.uni_account {
+                    WSS_API_PM_BINANCE.to_string()
+                } else if self.simulated {
+                    match self.product_type.as_str() {
+                        crate::constants::PRODUCT_BINANCE_SPOT => {
+                            SIMULATED_WSS_API_SPOT_BINANCE.to_string()
+                        }
+                        crate::constants::PRODUCT_BINANCE_SWAP => {
+                            SIMULATED_WSS_API_SWAP_BINANCE.to_string()
+                        }
+                        crate::constants::PRODUCT_BINANCE_FUT => {
+                            SIMULATED_WSS_API_FUT_BINANCE.to_string()
+                        }
+                        other => panic!("unsupported Binance product_type: {}", other),
+                    }
+                } else {
+                    match self.product_type.as_str() {
+                        crate::constants::PRODUCT_BINANCE_SPOT => WSS_API_SPOT_BINANCE.to_string(),
+                        crate::constants::PRODUCT_BINANCE_SWAP => WSS_API_SWAP_BINANCE.to_string(),
+                        crate::constants::PRODUCT_BINANCE_FUT => WSS_API_FUT_BINANCE.to_string(),
+                        other => panic!("unsupported Binance product_type: {}", other),
+                    }
                 }
             }
             _ => {
@@ -215,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn bybit_simulated_uses_testnet() {
+    fn bybit_simulated_uses_demo_trading() {
         let raw = r#"{"port":6017,"exchange":"bybit","product_type":"linear",
                       "simulated":true,"api_key":"k","secret_key":"s"}"#;
         let cfg = OmsConfig::from_json_str(raw).unwrap();
@@ -264,5 +334,51 @@ mod tests {
             OmsConfig::from_json_str(raw2).unwrap().broker_code.as_deref(),
             Some("abc123")
         );
+    }
+
+    #[test]
+    fn binance_classic_urls_follow_product_and_simulated() {
+        let cases = [
+            ("spot", REST_API_SPOT_BINANCE, WSS_API_SPOT_BINANCE),
+            ("swap", REST_API_SWAP_BINANCE, WSS_API_SWAP_BINANCE),
+            ("fut", REST_API_FUT_BINANCE, WSS_API_FUT_BINANCE),
+        ];
+        for (product, rest, wss) in cases {
+            let raw = format!(
+                r#"{{"port":6100,"exchange":"binance","product_type":"{}",
+                     "api_key":"k","secret_key":"s"}}"#,
+                product
+            );
+            let cfg = OmsConfig::from_json_str(&raw).unwrap();
+            assert_eq!(cfg.rest_base_url(), rest, "product {}", product);
+            assert_eq!(cfg.wss_private_url(), wss, "product {}", product);
+        }
+
+        let spot = OmsConfig::from_json_str(
+            r#"{"port":6100,"exchange":"binance","product_type":"spot",
+                 "simulated":true,"api_key":"k","secret_key":"s"}"#,
+        )
+        .unwrap();
+        assert_eq!(spot.rest_base_url(), SIMULATED_REST_API_SPOT_BINANCE);
+        assert_eq!(spot.wss_private_url(), SIMULATED_WSS_API_SPOT_BINANCE);
+
+        let fut = OmsConfig::from_json_str(
+            r#"{"port":6100,"exchange":"binance","product_type":"fut",
+                 "simulated":true,"api_key":"k","secret_key":"s"}"#,
+        )
+        .unwrap();
+        assert_eq!(fut.rest_base_url(), SIMULATED_REST_API_DERIVATIVES_BINANCE);
+        assert_eq!(fut.wss_private_url(), SIMULATED_WSS_API_FUT_BINANCE);
+    }
+
+    #[test]
+    fn binance_unified_account_uses_portfolio_endpoints() {
+        let cfg = OmsConfig::from_json_str(
+            r#"{"port":6100,"exchange":"binance","product_type":"swap",
+                 "uni_account":true,"api_key":"k","secret_key":"s"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.rest_base_url(), REST_API_PM_BINANCE);
+        assert_eq!(cfg.wss_private_url(), WSS_API_PM_BINANCE);
     }
 }

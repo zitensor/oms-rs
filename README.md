@@ -9,6 +9,7 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 | 交易所 | product_type | 说明 |
 |---|---|---|
 | Bybit | `spot` / `linear` / `margin` | margin 走 `category=spot` + `isLeverage=1` |
+| Binance | `spot` / `swap` / `fut` | spot / USDⓈ-M / COIN-M；可选统一账户 spot/UM |
 | KuCoin | `fut` / `spot` | spot 实为 margin HF（`autoBorrow`/`autoRepay`） |
 | OKEX | `spot` / `swap` / `fut` / `option` | 全部走 V5 API，合约按 `posSide` 开平仓 |
 
@@ -79,6 +80,7 @@ Nacos dataId 与字段完全沿用 Python 版：
 | 交易所 | 必填 | 可选 |
 |---|---|---|
 | Bybit | `api_key` `secret_key` | — |
+| Binance | `api_key` `secret_key` | `uni_account`（默认 false，仅支持 spot/swap） |
 | KuCoin | `api_key` `secret_key` `pass_phrase` | `margin_mode`（默认 cross，仅 fut） |
 | OKEX | `api_key` `secret_key` `pass_phrase` | `broker_code`（返佣码，写入下单 `tag`） |
 
@@ -169,7 +171,7 @@ docker run --rm \
 
 Rust 版与 Python 版协议完全兼容，可按进程逐个替换：
 
-1. **testnet 验证**（仅 Bybit）：把 Nacos 配置的 `simulated` 设为 `true`，
+1. **testnet 验证**（Bybit / Binance）：把 Nacos 配置的 `simulated` 设为 `true`，
    用新端口起 Rust 版，跑 `python3 liqLib/client/broker.py -e bybit -p <port> ...`
    下小单/撤单，与 Python 版日志逐条对比
 2. **新端口小仓位实盘**：复制一份 Nacos 配置改端口，起 Rust 版，
@@ -198,6 +200,14 @@ KuCoin 无 testnet，只能用小仓位实盘验证。Bybit margin 与 KuCoin ma
 - Nacos 凭据走环境变量而非硬编码
 - Nacos 响应用 `text()` 解析（Nacos v1 返回纯文本，`json()` 会失败）
 - 状态转换集中在 core actor，消除了 Python 版 `_send_order` 并发改 pool 的竞态
+- KuCoin fut 启动时必须成功加载完整的合约 multiplier 表和持仓快照；网络、业务响应或
+  数据结构异常都会阻止 OMS 启动，避免按错误 multiplier 计算均价或漏设 `reduceOnly`
+- **Binance spot 私有流**：Python 版仍使用已退役的 REST listenKey；这里改用当前
+  `userDataStream.subscribe.signature` WebSocket API。交易所接入方式不同，但归一化后仍走
+  公共 `CoreEvent -> order_update/error` 路径，策略端消息字段与状态机不变
+- **Binance spot IOC/MARKET**：Python 对所有非 POST_ONLY 现货单都强制 `GTC`，会把 IOC
+  改成挂单，并给 MARKET 带非法参数；这里按策略传入语义发送 IOC，MARKET 不带
+  `timeInForce`/`price`
 - **OKEX option 的 `ordType`**：Python 版写成 `'0'`（旧 v3 格式，`okex/utils.py:104-105`），
   V5 已统一为 `limit` / `post_only` / `ioc` / `market`。这里按 V5 正确取值实现，
   与其他三种 instrument 一致，并补上了 Python 未映射的 `FOK`
@@ -211,7 +221,7 @@ KuCoin 无 testnet，只能用小仓位实盘验证。Bybit margin 与 KuCoin ma
 
 ## 未实现
 
-- 其他交易所（BIT / HASHKEY / BINANCE / WOOX / DERIBIT）
+- 其他交易所（BIT / HASHKEY / WOOX / DERIBIT）
 - OKEX 的批量下单/撤单（`place_batch_order` / `batch_cancel_order`）——
   `orderService.py` 从未调用
 - `rate_limit.py` / `order_request.py` / `latency.py` —— 已确认 `orderService.py`

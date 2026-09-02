@@ -14,8 +14,10 @@
 - Bybit：`spot` / `linear` / `margin`
 - KuCoin：`spot`（实为 margin HF）/ `fut`
 - OKEX：`spot` / `swap` / `fut` / `option`（全部走 V5 API）
+- Binance（2026-08-30 扩展）：`spot` / `swap`（USDⓈ-M）/ `fut`（COIN-M），
+  以及 `uni_account=true` 下的 spot / swap
 
-即当前生产在跑的全部 8 个进程：
+初始范围对应当时生产运行的 8 个进程：
 
 ```
 OMS_BYBIT_BITENSOR_LINEAR_6017   OMS_BYBIT_MX_LINEAR_6027
@@ -26,7 +28,7 @@ OMS_KUCOIN_BITENSOR_FUT_8613     OMS_KUCOIN_BITENSOR_SPOT_8623
 
 明确不做：
 
-- BIT / HASHKEY / BINANCE / WOOX / DERIBIT 适配器
+- BIT / HASHKEY / WOOX / DERIBIT 适配器
 - 批量下单/撤单（`place_batch_order` / `batch_cancel_order`）—— `orderService.py` 从未调用
 - `rate_limit.py` / `order_request.py` / `latency.py` —— 已确认 `orderService.py` 从未调用，是死代码
 - `do_pull_after_cancel` / `check_order_state` / `support_cancel_all` —— 同样未被调用
@@ -272,8 +274,8 @@ Nacos 客户端流程：
 - `Parse`（响应解析失败）
 
 发给策略端的错误文本保持 `OrderPlaceFailed {error}` 格式 —— `broker.py` 收到 error 会
-`close_me()`，文本要可辨识。Bybit/KuCoin 走不到的 binance 专属分支
-（`-2011 Unknown order sent`）不实现。
+`close_me()`，文本要可辨识。Binance 撤单失败（包括 `-2011 Unknown order sent`）
+归入公共 retry 路径：先推当前快照，再 REST 查单回补。
 
 ## 11. 测试策略
 

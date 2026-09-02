@@ -1,0 +1,503 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oms-sim-bn-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bn-swap-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oms-rs
+      app.kubernetes.io/instance: bn-swap-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oms-rs
+        app.kubernetes.io/instance: bn-swap-sim
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: vm-0-10-ubuntu
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: oms
+          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          imagePullPolicy: Always
+          args:
+            - --config_nacos
+            - BN_SIM_SWAP_9105
+          envFrom:
+            - secretRef:
+                name: oms-nacos
+          ports:
+            - name: oms
+              containerPort: 9105
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 9105
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9105
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9105
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oms-sim-bn-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bn-swap-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bn-swap-sim
+  ports:
+    - name: oms
+      port: 9105
+      targetPort: 9105
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oms-sim-bn-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bn-spot-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oms-rs
+      app.kubernetes.io/instance: bn-spot-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oms-rs
+        app.kubernetes.io/instance: bn-spot-sim
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: vm-0-10-ubuntu
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: oms
+          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          imagePullPolicy: Always
+          args:
+            - --config_nacos
+            - BN_SIM_SPOT_9107
+          envFrom:
+            - secretRef:
+                name: oms-nacos
+          ports:
+            - name: oms
+              containerPort: 9107
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 9107
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9107
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9107
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oms-sim-bn-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bn-spot-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bn-spot-sim
+  ports:
+    - name: oms
+      port: 9107
+      targetPort: 9107
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oms-sim-bybit-linear
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bybit-linear-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oms-rs
+      app.kubernetes.io/instance: bybit-linear-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oms-rs
+        app.kubernetes.io/instance: bybit-linear-sim
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: vm-0-10-ubuntu
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: oms
+          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          imagePullPolicy: Always
+          args:
+            - --config_nacos
+            - OMS_BYBIT_LINEAR_SIM_6007
+          envFrom:
+            - secretRef:
+                name: oms-nacos
+          ports:
+            - name: oms
+              containerPort: 6007
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6007
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 6007
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6007
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oms-sim-bybit-linear
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bybit-linear-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bybit-linear-sim
+  ports:
+    - name: oms
+      port: 6007
+      targetPort: 6007
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oms-sim-bybit-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bybit-spot-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oms-rs
+      app.kubernetes.io/instance: bybit-spot-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oms-rs
+        app.kubernetes.io/instance: bybit-spot-sim
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: vm-0-10-ubuntu
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: oms
+          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          imagePullPolicy: Always
+          args:
+            - --config_nacos
+            - OMS_BYBIT_SPOT_SIM_6006
+          envFrom:
+            - secretRef:
+                name: oms-nacos
+          ports:
+            - name: oms
+              containerPort: 6006
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6006
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 6006
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6006
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oms-sim-bybit-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bybit-spot-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: bybit-spot-sim
+  ports:
+    - name: oms
+      port: 6006
+      targetPort: 6006
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oms-sim-okx-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: okx-swap-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oms-rs
+      app.kubernetes.io/instance: okx-swap-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oms-rs
+        app.kubernetes.io/instance: okx-swap-sim
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: vm-0-10-ubuntu
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: oms
+          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v4-dedup
+          imagePullPolicy: Always
+          args:
+            - --config_nacos
+            - OMS_OKX_SIM_SWAP_8403
+          envFrom:
+            - secretRef:
+                name: oms-nacos
+          ports:
+            - name: oms
+              containerPort: 8403
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8403
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8403
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8403
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oms-sim-okx-swap
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: okx-swap-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: okx-swap-sim
+  ports:
+    - name: oms
+      port: 8403
+      targetPort: 8403
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oms-sim-okx-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: okx-spot-sim
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oms-rs
+      app.kubernetes.io/instance: okx-spot-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oms-rs
+        app.kubernetes.io/instance: okx-spot-sim
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: vm-0-10-ubuntu
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: oms
+          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          imagePullPolicy: Always
+          args:
+            - --config_nacos
+            - OMS_OKX_SIM_SPOT_8404
+          envFrom:
+            - secretRef:
+                name: oms-nacos
+          ports:
+            - name: oms
+              containerPort: 8404
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8404
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8404
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8404
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oms-sim-okx-spot
+  namespace: trading
+  labels:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: okx-spot-sim
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oms-rs
+    app.kubernetes.io/instance: okx-spot-sim
+  ports:
+    - name: oms
+      port: 8404
+      targetPort: 8404
+      protocol: TCP
