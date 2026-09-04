@@ -18,8 +18,8 @@ pub const REST_API_SPOT_KUCOIN: &str = "https://api.kucoin.com";
 
 // ── OKEX URL (constants.py:92-100) ───────────────────────────────────
 //
-// 生产走 aws 域名（延迟更低），模拟盘走主站域名 + x-simulated-trading 头。
-pub const REST_API_OKEX: &str = "https://aws.okx.com";
+// OKX 已停用 aws.okx.com；Global 生产 REST 使用官方推荐域名。
+pub const REST_API_OKEX: &str = "https://openapi.okx.com";
 pub const WSS_API_OKEX_PRI: &str = "wss://ws.okx.com:8443/ws/v5/private";
 pub const SIMULATED_REST_API_OKEX: &str = "https://www.okx.com";
 pub const SIMULATED_WSS_API_OKEX_PRI: &str =
@@ -140,7 +140,7 @@ impl OmsConfig {
                     REST_API_SPOT_KUCOIN.to_string()
                 }
             }
-            // okex/client.py:92-97 —— 模拟盘用主站域名，生产用 aws 域名
+            // 模拟盘用主站域名，Global 生产用 openapi 域名。
             "okex" | "okx" => {
                 if self.simulated {
                     SIMULATED_REST_API_OKEX.to_string()
