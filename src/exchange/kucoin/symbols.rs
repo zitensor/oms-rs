@@ -69,7 +69,10 @@ impl SymbolInfo {
             let multiplier = item
                 .get("multiplier")
                 .and_then(json_to_decimal)
-                .filter(|v| *v > Decimal::ZERO)
+                // KuCoin inverse contracts (for example ETHUSDM) legitimately
+                // use -1. Keep the sign to match the infrastructure Python OMS;
+                // only zero or missing multipliers are unusable.
+                .filter(|v| *v != Decimal::ZERO)
                 .ok_or_else(|| format!("contract {} has invalid multiplier: {}", symbol, item))?;
             units.insert(symbol.to_string(), multiplier);
         }
@@ -222,6 +225,12 @@ mod tests {
         });
         assert!(SymbolInfo::from_response(&missing).is_err());
 
+        let zero = serde_json::json!({
+            "code":"200000",
+            "data":[{"symbol":"XBTUSDTM","multiplier":0}]
+        });
+        assert!(SymbolInfo::from_response(&zero).is_err());
+
         let failure = serde_json::json!({"code":"400100","msg":"bad request"});
         assert!(SymbolInfo::from_response(&failure).is_err());
     }
@@ -232,13 +241,15 @@ mod tests {
             "code":"200000",
             "data":[
                 {"symbol":"XBTUSDTM","multiplier":0.001},
-                {"symbol":"ETHUSDTM","multiplier":"0.01"}
+                {"symbol":"ETHUSDTM","multiplier":"0.01"},
+                {"symbol":"ETHUSDM","multiplier":-1}
             ]
         });
         let info = SymbolInfo::from_response(&body).unwrap();
-        assert_eq!(info.len(), 2);
+        assert_eq!(info.len(), 3);
         assert_eq!(info.unit("XBTUSDTM").unwrap().to_string(), "0.001");
         assert_eq!(info.unit("ETHUSDTM").unwrap().to_string(), "0.01");
+        assert_eq!(info.unit("ETHUSDM").unwrap().to_string(), "-1");
     }
 
     #[test]
