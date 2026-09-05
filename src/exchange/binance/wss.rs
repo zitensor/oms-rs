@@ -276,10 +276,23 @@ pub fn normalize_ws_order(order: &Value, product_type: &str) -> Result<OrderUpda
     };
     let status = order.get("X").and_then(Value::as_str).unwrap_or("");
 
+    // Spot executionReport uses `c` for the cancel request's newly generated
+    // client id and `C` for the original order client id.  The OMS cache is
+    // keyed by the original id, so a cancel update must prefer `C`; otherwise
+    // the order remains OPEN until the slower REST reconciliation runs.
+    let client_order_id = if status == "CANCELED" {
+        value_text(order.get("C"))
+            .filter(|value| !value.is_empty())
+            .or_else(|| value_text(order.get("c")))
+    } else {
+        value_text(order.get("c"))
+    }
+    .ok_or_else(|| AdapterError::Parse(format!("missing c/C in {}", order)))?;
+
     Ok(OrderUpdate {
         topic: crate::exchange::types::TOPIC_CUMULATIVE.into(),
         exchange_order_id,
-        client_order_id: required_text(order, "c")?,
+        client_order_id,
         last_update_timestamp: order
             .get("T")
             .and_then(value_i64)
@@ -359,6 +372,20 @@ mod tests {
         assert_eq!(u.executed_size, "0.003320");
         assert_eq!(u.unfilled_amount, "0.000000");
         assert_eq!(u.last_update_timestamp, 1720021102481);
+    }
+
+    #[test]
+    fn canceled_spot_report_uses_original_client_order_id() {
+        let event: Value = serde_json::from_str(
+            r#"{"e":"executionReport","E":1720021102482,"s":"ETHUSDT",
+                "c":"generated-cancel-id","C":"SpreadTradingLevel418150884542",
+                "q":"0.08300000","X":"CANCELED","i":11487766162,
+                "z":"0.00000000","Z":"0","T":1720021102481}"#,
+        )
+        .unwrap();
+        let update = normalize_ws_order(&event, PRODUCT_BINANCE_SPOT).unwrap();
+        assert_eq!(update.client_order_id, "SpreadTradingLevel418150884542");
+        assert_eq!(update.state, STATE_CLOSED);
     }
 
     #[test]

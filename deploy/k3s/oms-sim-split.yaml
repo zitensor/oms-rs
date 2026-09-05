@@ -25,7 +25,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: oms
-          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          image: 10.7.0.10:30500/oms-rs:v0.3.1
           imagePullPolicy: Always
           args:
             - --config_nacos
@@ -109,7 +109,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: oms
-          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          image: 10.7.0.10:30500/oms-rs:v0.3.1
           imagePullPolicy: Always
           args:
             - --config_nacos
@@ -193,7 +193,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: oms
-          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          image: 10.7.0.10:30500/oms-rs:v0.3.1
           imagePullPolicy: Always
           args:
             - --config_nacos
@@ -277,7 +277,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: oms
-          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          image: 10.7.0.10:30500/oms-rs:v0.3.1
           imagePullPolicy: Always
           args:
             - --config_nacos
@@ -361,7 +361,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: oms
-          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v4-dedup
+          image: 10.7.0.10:30500/oms-rs:v0.3.1
           imagePullPolicy: Always
           args:
             - --config_nacos
@@ -445,7 +445,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: oms
-          image: 10.7.0.10:30500/oms-rs:sim-20260902-demo-v3
+          image: 10.7.0.10:30500/oms-rs:v0.3.1
           imagePullPolicy: Always
           args:
             - --config_nacos
