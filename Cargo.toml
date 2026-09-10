@@ -1,6 +1,6 @@
 [package]
 name = "oms-rs"
-version = "0.3.2"
+version = "0.3.7"
 edition = "2021"
 
 [dependencies]
@@ -10,7 +10,7 @@ tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 reqwest = { version = "0.12", features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
@@ -22,11 +22,13 @@ rust_decimal = "1"
 hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
+aes-gcm = "0.10"
 hex = "0.4"
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 urlencoding = "2"
 rand = "0.8"
+tokio-postgres = "0.7"
 
 [features]
 # 暴露 MockAdapter 与 CaptureSink 给 tests/ 下的集成测试

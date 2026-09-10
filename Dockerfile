@@ -17,7 +17,6 @@ RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/
 
 COPY --from=builder /app/target/release/oms-rs /usr/local/bin/oms
 
-# Nacos 凭据通过环境变量注入，不写入镜像：
-#   NCS_SERVER_ADDRESSES / NCS_NAMESPACE / NCS_USERNAME / NCS_PASSWORD
-# dataId 可用 -ncs 参数或 NCS 环境变量指定
+# 新部署通过 DATABASE_URL / OMS_CREDENTIAL_MASTER_KEY 加载 TradingUnit。
+# Nacos 环境变量与 -ncs 参数仅用于存量 Deployment 兼容迁移。
 ENTRYPOINT ["oms"]

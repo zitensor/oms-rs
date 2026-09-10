@@ -3,6 +3,7 @@
 //! 与 Bybit/KuCoin 的差别：登录用 `op: login` 帧，保活是**应用层纯文本
 //! "ping"/"pong"**（不是 JSON），断线后需重新 login 再订阅。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ use super::sign::sign_ws_login;
 use crate::constants::{STATE_CLOSED, STATE_OPEN};
 use crate::exchange::types::{OrderUpdate, TOPIC_CUMULATIVE};
 use crate::exchange::ws::{WsClient, WsFrame};
+use crate::metrics::ServiceMetrics;
 
 /// utils.py:400 —— recv 超时 25s 后发 ping
 const RECV_TIMEOUT_SECS: u64 = 25;
@@ -114,6 +116,7 @@ pub struct OkexWss {
     pass_phrase: String,
     /// 大写形式，用于 orders 频道的 instType（client.py:39）
     inst_type_upper: String,
+    metrics: Arc<ServiceMetrics>,
 }
 
 impl OkexWss {
@@ -124,12 +127,24 @@ impl OkexWss {
         pass_phrase: String,
         instrument_type: &str,
     ) -> Self {
+        Self::new_with_metrics(url, api_key, secret_key, pass_phrase, instrument_type, Arc::new(ServiceMetrics::default()))
+    }
+
+    pub fn new_with_metrics(
+        url: String,
+        api_key: String,
+        secret_key: String,
+        pass_phrase: String,
+        instrument_type: &str,
+        metrics: Arc<ServiceMetrics>,
+    ) -> Self {
         Self {
             url,
             api_key,
             secret_key,
             pass_phrase,
             inst_type_upper: instrument_type.to_uppercase(),
+            metrics,
         }
     }
 
@@ -194,6 +209,7 @@ impl OkexWss {
                 tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
                 continue;
             }
+            self.metrics.set_exchange_connected(true);
 
             let mut last_activity = tokio::time::Instant::now();
             loop {
@@ -230,6 +246,7 @@ impl OkexWss {
                 }
             }
 
+            self.metrics.set_exchange_connected(false);
             ws.disconnect().await;
             warn!("okex private ws disconnected, reconnecting");
             tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;

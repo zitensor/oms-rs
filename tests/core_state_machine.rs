@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use oms_rs::constants::*;
 use oms_rs::core::{CaptureSink, CoreEvent, OmsCore};
+use oms_rs::core::order::Order;
 use oms_rs::exchange::binance::wss::normalize_ws_order as normalize_binance_ws_order;
 use oms_rs::exchange::mock::{CreateBehavior, MockAdapter};
 use oms_rs::exchange::types::{CancelOutcome, OrderUpdate};
@@ -98,6 +99,40 @@ fn update(eid: &str, cid: &str, state: &str, exec: &str, avg: &str) -> OrderUpda
         filled_amount: None,
         filled_cash_amount: None,
     }
+}
+
+#[test]
+fn metrics_tick_publishes_pending_and_open_orders() {
+    let mut h = harness(MockAdapter::new());
+    let pool = h.core.orders.get_mut(&None).unwrap();
+    pool.strategy_intended_orders.insert(
+        "pending-1".into(),
+        Order {
+            strategy_order_id: "pending-1".into(),
+            ..Default::default()
+        },
+    );
+    pool.exchange_open_orders.insert(
+        "exchange-1".into(),
+        Order {
+            strategy_order_id: "open-1".into(),
+            exchange_order_id: "exchange-1".into(),
+            symbol: "ETHUSDT".into(),
+            side: "BUY".into(),
+            price: "3000".into(),
+            size: "0.5".into(),
+            unfilled_amount: "0.2".into(),
+            ..Default::default()
+        },
+    );
+
+    h.core.handle(CoreEvent::MetricsTick);
+
+    let snapshot = h.core.metrics.snapshot(0);
+    assert_eq!(snapshot.orders.pending_orders, 1);
+    assert_eq!(snapshot.orders.open_orders, 1);
+    assert_eq!(snapshot.orders.visible_open_orders.len(), 1);
+    assert_eq!(snapshot.orders.visible_open_orders[0].symbol, "ETHUSDT");
 }
 
 // ───────────────────── 校验分支 ─────────────────────

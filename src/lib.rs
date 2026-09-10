@@ -10,6 +10,8 @@ pub mod constants;
 pub mod core;
 pub mod exchange;
 pub mod logging;
+pub mod metrics;
 pub mod nacos;
+pub mod pg_config;
 pub mod protocol;
 pub mod server;

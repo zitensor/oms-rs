@@ -1,7 +1,6 @@
 //! Nacos 配置拉取。
 //!
-//! 相比 mds-rs 的 22 行裸 `reqwest::get`，这里补齐了 Python 版（nacos-sdk-python）
-//! 实际具备的能力：登录鉴权、namespace(tenant)、纯文本响应解析、本地快照容灾。
+//! 使用 Nacos 3.x Client API，提供登录鉴权、namespace、响应解析和本地快照容灾。
 //!
 //! 凭据来自环境变量，不像 infrastructure/config.py 那样硬编码明文密码。
 
@@ -17,6 +16,8 @@ pub const ENV_PASSWORD: &str = "NCS_PASSWORD";
 
 const DEFAULT_GROUP: &str = "DEFAULT_GROUP";
 const SNAPSHOT_DIR: &str = "nacos-data/snapshot";
+const REMOTE_FETCH_ATTEMPTS: usize = 3;
+const REMOTE_FETCH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct NacosClient {
@@ -36,6 +37,8 @@ pub enum NacosError {
     Http(#[from] reqwest::Error),
     #[error("login failed: {0}")]
     Login(String),
+    #[error("invalid Nacos response: {0}")]
+    InvalidResponse(String),
     #[error("config not found for dataId {0}, and no local snapshot available")]
     NotFound(String),
 }
@@ -67,7 +70,7 @@ impl NacosClient {
         self
     }
 
-    /// POST /nacos/v1/auth/login -> accessToken
+    /// POST /nacos/v3/auth/user/login -> accessToken
     ///
     /// 未配置用户名密码时返回 None（Nacos 可能未开启鉴权）。
     async fn login(&self) -> Result<Option<String>, NacosError> {
@@ -75,7 +78,7 @@ impl NacosClient {
             return Ok(None);
         };
 
-        let url = format!("{}/nacos/v1/auth/login", self.server);
+        let url = format!("{}/nacos/v3/auth/user/login", self.server);
         let resp = self
             .http
             .post(&url)
@@ -88,13 +91,16 @@ impl NacosClient {
         }
 
         let body: serde_json::Value = resp.json().await?;
-        let token = body
+        let data = body.get("data").unwrap_or(&body);
+        let token = data
             .get("accessToken")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
         if token.is_none() {
-            return Err(NacosError::Login(format!("no accessToken in {}", body)));
+            return Err(NacosError::Login(
+                "response did not include accessToken".to_string(),
+            ));
         }
         Ok(token)
     }
@@ -102,21 +108,33 @@ impl NacosClient {
     /// 拉取配置。远端失败时回落本地快照，对齐 Python 版
     /// `firstGetConfig` 的「先线上后本地」语义。
     pub async fn get_config(&self, data_id: &str) -> Result<String, NacosError> {
-        match self.fetch_remote(data_id).await {
-            Ok(content) => {
-                self.save_snapshot(data_id, &content);
-                Ok(content)
-            }
-            Err(e) => {
-                warn!("Nacos remote fetch failed for {}: {}", data_id, e);
-                match self.load_snapshot(data_id) {
-                    Some(content) => {
-                        info!("Loaded {} from local snapshot", data_id);
-                        Ok(content)
+        let mut last_error = None;
+        for attempt in 1..=REMOTE_FETCH_ATTEMPTS {
+            match self.fetch_remote(data_id).await {
+                Ok(content) => {
+                    self.save_snapshot(data_id, &content);
+                    return Ok(content);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < REMOTE_FETCH_ATTEMPTS {
+                        tokio::time::sleep(REMOTE_FETCH_RETRY_DELAY).await;
                     }
-                    None => Err(NacosError::NotFound(data_id.to_string())),
                 }
             }
+        }
+        warn!(
+            "Nacos remote fetch failed for {} after {} attempts: {}",
+            data_id,
+            REMOTE_FETCH_ATTEMPTS,
+            last_error.expect("at least one fetch attempt")
+        );
+        match self.load_snapshot(data_id) {
+            Some(content) => {
+                info!("Loaded {} from local snapshot", data_id);
+                Ok(content)
+            }
+            None => Err(NacosError::NotFound(data_id.to_string())),
         }
     }
 
@@ -125,26 +143,34 @@ impl NacosClient {
 
         let mut req = self
             .http
-            .get(format!("{}/nacos/v1/cs/configs", self.server))
+            .get(format!("{}/nacos/v3/client/cs/config", self.server))
             .query(&[
                 ("dataId", data_id),
-                ("group", DEFAULT_GROUP),
-                ("tenant", self.namespace.as_str()),
+                ("groupName", DEFAULT_GROUP),
+                ("namespaceId", self.namespace.as_str()),
             ]);
         if let Some(t) = &token {
-            req = req.query(&[("accessToken", t.as_str())]);
+            req = req.header("accessToken", t);
         }
 
         let resp = req.send().await?;
         let status = resp.status();
-        // Nacos v1 /cs/configs 返回纯文本配置体，Content-Type 常非 JSON。
-        // mds-rs 直接 resp.json() 在多数情况下会失败，这里必须先取 text。
-        let body = resp.text().await?;
+        let body: serde_json::Value = resp.json().await?;
 
         if !status.is_success() {
-            return Err(NacosError::Login(format!("status {}: {}", status, body)));
+            return Err(NacosError::InvalidResponse(format!("status {}", status)));
         }
-        Ok(body)
+        if body.get("code").and_then(|value| value.as_i64()) != Some(0) {
+            let message = body
+                .get("message")
+                .and_then(|value| value.as_str())
+                .unwrap_or("request failed");
+            return Err(NacosError::InvalidResponse(message.to_string()));
+        }
+        body.pointer("/data/content")
+            .and_then(|value| value.as_str())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| NacosError::InvalidResponse("missing data.content".to_string()))
     }
 
     fn snapshot_path(&self, data_id: &str) -> PathBuf {
@@ -184,6 +210,9 @@ fn read_if_exists(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn test_client(dir: &Path) -> NacosClient {
         NacosClient {
@@ -229,5 +258,61 @@ mod tests {
         assert_eq!(got, r#"{"port":9999}"#);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetches_config_through_nacos_v3_api() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                r#"{"accessToken":"test-token","tokenTtl":18000}"#,
+                r#"{"code":0,"message":"success","data":{"content":"{\"port\":6017}","contentType":"json"}}"#,
+            ];
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0_u8; 8192];
+                let count = socket.read(&mut buffer).await.unwrap();
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..count]).into_owned());
+                let message = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                );
+                socket.write_all(message.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = NacosClient {
+            server: format!("http://{}", address),
+            namespace: "public".to_string(),
+            username: Some("nacos".to_string()),
+            password: Some("secret".to_string()),
+            http: reqwest::Client::new(),
+            snapshot_dir: std::env::temp_dir(),
+        };
+
+        assert_eq!(
+            client.fetch_remote("OMS_TEST").await.unwrap(),
+            r#"{"port":6017}"#
+        );
+        server.await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("POST /nacos/v3/auth/user/login "));
+        assert!(requests[0].contains("username=nacos&password=secret"));
+        assert!(requests[1].starts_with("GET /nacos/v3/client/cs/config?"));
+        assert!(requests[1].contains("dataId=OMS_TEST"));
+        assert!(requests[1].contains("groupName=DEFAULT_GROUP"));
+        assert!(requests[1].contains("namespaceId=public"));
+        assert!(requests[1]
+            .to_ascii_lowercase()
+            .contains("accesstoken: test-token"));
     }
 }

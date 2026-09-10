@@ -1,5 +1,6 @@
 //! Bybit 私有 WS，对齐 exchange_adapter/bybit/client.py::WssClient
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -11,6 +12,7 @@ use crate::constants::{PRODUCT_BYBIT_SPOT, PRODUCT_BYBIT_SPOT_MARGIN, STATE_CLOS
 use crate::core::order::now_ms;
 use crate::exchange::types::OrderUpdate;
 use crate::exchange::ws::{WsClient, WsFrame};
+use crate::metrics::ServiceMetrics;
 
 /// client.py:131 —— recv 超时 1s，用于驱动 23:30 检查
 const RECV_TIMEOUT_SECS: u64 = 1;
@@ -25,6 +27,7 @@ const RECONNECT_WAIT_SECS: u64 = 3;
 /// 只看"有没有收到任何帧"而不是专门盯 pong —— 正常收着订单推送就说明
 /// 链路是活的，没必要因为 pong 丢一次就重连。
 const SILENCE_TIMEOUT_SECS: u64 = PING_INTERVAL_SECS * 3;
+const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 
 /// utils.py:110-114
 ///
@@ -88,10 +91,15 @@ pub struct BybitWss {
     api_key: String,
     secret_key: String,
     order_topic: String,
+    metrics: Arc<ServiceMetrics>,
 }
 
 impl BybitWss {
     pub fn new(url: String, api_key: String, secret_key: String, product_type: &str) -> Self {
+        Self::new_with_metrics(url, api_key, secret_key, product_type, Arc::new(ServiceMetrics::default()))
+    }
+
+    pub fn new_with_metrics(url: String, api_key: String, secret_key: String, product_type: &str, metrics: Arc<ServiceMetrics>) -> Self {
         // client.py:48-51 —— margin 订阅 order.spot
         let p = if product_type == PRODUCT_BYBIT_SPOT_MARGIN {
             PRODUCT_BYBIT_SPOT
@@ -103,6 +111,7 @@ impl BybitWss {
             api_key,
             secret_key,
             order_topic: format!("order.{}", p),
+            metrics,
         }
     }
 
@@ -132,12 +141,23 @@ impl BybitWss {
                 tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
                 continue;
             }
+            if !self.await_ack(&mut ws, "auth").await {
+                ws.disconnect().await;
+                tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
+                continue;
+            }
             let sub = json!({"op": "subscribe", "args": [self.order_topic]});
             if !ws.send_json(&sub).await {
                 ws.disconnect().await;
                 tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
                 continue;
             }
+            if !self.await_ack(&mut ws, "subscribe").await {
+                ws.disconnect().await;
+                tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
+                continue;
+            }
+            self.metrics.set_exchange_connected(true);
 
             // 接收循环
             let mut last_ping = tokio::time::Instant::now();
@@ -203,9 +223,38 @@ impl BybitWss {
                 }
             }
 
+            self.metrics.set_exchange_connected(false);
             ws.disconnect().await;
             warn!("Bybit private ws disconnected, reconnecting");
             tokio::time::sleep(Duration::from_secs(RECONNECT_WAIT_SECS)).await;
+        }
+    }
+
+    async fn await_ack(&self, ws: &mut WsClient, expected_op: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                error!("Bybit {} acknowledgement timed out", expected_op);
+                return false;
+            }
+            match tokio::time::timeout(remaining, ws.recv()).await {
+                Ok(Some(WsFrame::Json(message))) => {
+                    if message.get("op").and_then(Value::as_str) != Some(expected_op) {
+                        continue;
+                    }
+                    if message.get("success").and_then(Value::as_bool) == Some(true) {
+                        return true;
+                    }
+                    error!("Bybit {} rejected: {}", expected_op, message);
+                    return false;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => {
+                    error!("Bybit connection closed before {} acknowledgement", expected_op);
+                    return false;
+                }
+            }
         }
     }
 

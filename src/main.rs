@@ -16,12 +16,26 @@ use oms_rs::constants::MAX_UPDATE_DELAY_IN_MINUTE;
 use oms_rs::core::{CoreEvent, OmsCore};
 use oms_rs::exchange::{build_adapter, ExchangeAdapter};
 use oms_rs::logging::setup_logging;
+use oms_rs::metrics::ServiceMetrics;
 use oms_rs::nacos::NacosClient;
+use oms_rs::pg_config::load_trading_unit;
 use oms_rs::server::WsServer;
 
 #[derive(Parser, Debug)]
 #[command(name = "oms-rs", about = "Rust OMS service")]
 struct Args {
+    /// PostgreSQL 中的 TradingUnit ID（新部署方式）
+    #[arg(long = "trading-unit-id", env = "OMS_TRADING_UNIT_ID", default_value = "")]
+    trading_unit_id: String,
+
+    /// 覆盖监听端口，K3s 新部署默认 8000
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// 覆盖监听地址
+    #[arg(long = "listen-ip")]
+    listen_ip: Option<String>,
+
     /// Nacos dataId，等价 wssServer.py 的 -ncs
     #[arg(short = 'n', long = "config_nacos", visible_alias = "ncs", default_value = "")]
     config_nacos: String,
@@ -43,19 +57,35 @@ async fn main() {
         }
     }
 
-    if config_nacos.is_empty() && args.config_file.is_empty() {
-        eprintln!("ERROR: No Config Specified, set -ncs or -f");
+    if args.trading_unit_id.is_empty() && config_nacos.is_empty() && args.config_file.is_empty() {
+        eprintln!("ERROR: No Config Specified, set --trading-unit-id, -ncs or -f");
         std::process::exit(1);
     }
 
-    let raw = load_raw_config(&config_nacos, &args.config_file).await;
-    let cfg = match OmsConfig::from_json_str(&raw) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Invalid config: {}\nraw: {}", e, raw);
-            std::process::exit(400);
+    let mut cfg = if !args.trading_unit_id.is_empty() {
+        match load_trading_unit(&args.trading_unit_id).await {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("Cannot load TradingUnit {}: {}", args.trading_unit_id, error);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let raw = load_raw_config(&config_nacos, &args.config_file).await;
+        match OmsConfig::from_json_str(&raw) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("Invalid config: {}", error);
+                std::process::exit(400);
+            }
         }
     };
+    if let Some(ip) = args.listen_ip {
+        cfg.ip = ip;
+    }
+    if let Some(port) = args.port {
+        cfg.port = port;
+    }
 
     setup_logging(
         cfg.log_file.as_deref(),
@@ -63,8 +93,8 @@ async fn main() {
         cfg.tracing_level(),
     );
     info!(
-        "wssServer start [nacos: {}] [file: {}] exchange={} product={} port={}",
-        config_nacos, args.config_file, cfg.exchange, cfg.product_type, cfg.port
+        "wssServer start trading_unit={} exchange={} product={} port={}",
+        args.trading_unit_id, cfg.exchange, cfg.product_type, cfg.port
     );
 
     // 构造交易所适配器（KuCoin fut 会在此预热合约面值与持仓表）
@@ -82,7 +112,8 @@ async fn main() {
     // 策略端 WS 服务
     let (client_tx, mut client_rx) = mpsc::unbounded_channel();
     let (close_tx, mut close_rx) = mpsc::unbounded_channel();
-    let ws_server = Arc::new(WsServer::new(client_tx, close_tx));
+    let metrics = Arc::new(ServiceMetrics::default());
+    let ws_server = Arc::new(WsServer::new_with_metrics(client_tx, close_tx, metrics.clone()));
 
     // client 消息 -> CoreEvent
     {
@@ -110,12 +141,27 @@ async fn main() {
     // 交易所私有 WS -> CoreEvent
     {
         let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
-        adapter.spawn_order_update_stream(upd_tx);
+        adapter.spawn_order_update_stream(upd_tx, metrics.clone());
         let tx = event_tx.clone();
+        let stream_metrics = metrics.clone();
         tokio::spawn(async move {
             while let Some(u) = upd_rx.recv().await {
+                stream_metrics.mark_exchange_event();
                 info!("order manager receive wss: {:?}", u);
                 let _ = tx.send(CoreEvent::ExchangeUpdate(u));
+            }
+        });
+    }
+
+
+    // 监控快照与交易事件走同一个 actor 队列，每 10 秒只执行一次有界复制。
+    {
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                ticker.tick().await;
+                let _ = tx.send(CoreEvent::MetricsTick);
             }
         });
     }
@@ -137,7 +183,7 @@ async fn main() {
     }
 
     // core actor
-    let core = OmsCore::new(ws_server.clone(), adapter, event_tx);
+    let core = OmsCore::new_with_metrics(ws_server.clone(), adapter, event_tx, metrics);
     tokio::spawn(core.run(event_rx));
 
     // HTTP/WS 监听

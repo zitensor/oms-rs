@@ -112,13 +112,14 @@ impl ExchangeAdapter for OkexAdapter {
         }
     }
 
-    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>) {
-        let wss = OkexWss::new(
+    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>, metrics: Arc<crate::metrics::ServiceMetrics>) {
+        let wss = OkexWss::new_with_metrics(
             self.wss_url.clone(),
             self.api_key.clone(),
             self.secret_key.clone(),
             self.pass_phrase.clone(),
             &self.instrument_type,
+            metrics,
         );
         tokio::spawn(async move { wss.run(tx).await });
     }

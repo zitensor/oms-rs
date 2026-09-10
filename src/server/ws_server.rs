@@ -14,7 +14,8 @@ use axum::{
         ws::{Message, WebSocket},
         Query, State, WebSocketUpgrade,
     },
-    response::Response,
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::get,
     Router,
 };
@@ -23,6 +24,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+use crate::metrics::ServiceMetrics;
 
 /// 从 client 收到的一条原始消息
 #[derive(Debug, Clone)]
@@ -41,6 +44,7 @@ struct WsServerInner {
     connection_counter: AtomicU64,
     message_tx: mpsc::UnboundedSender<ClientMessage>,
     close_tx: mpsc::UnboundedSender<String>,
+    metrics: Arc<ServiceMetrics>,
 }
 
 #[derive(Deserialize)]
@@ -53,12 +57,21 @@ impl WsServer {
         message_tx: mpsc::UnboundedSender<ClientMessage>,
         close_tx: mpsc::UnboundedSender<String>,
     ) -> Self {
+        Self::new_with_metrics(message_tx, close_tx, Arc::new(ServiceMetrics::default()))
+    }
+
+    pub fn new_with_metrics(
+        message_tx: mpsc::UnboundedSender<ClientMessage>,
+        close_tx: mpsc::UnboundedSender<String>,
+        metrics: Arc<ServiceMetrics>,
+    ) -> Self {
         Self {
             inner: Arc::new(WsServerInner {
                 connections: DashMap::new(),
                 connection_counter: AtomicU64::new(1),
                 message_tx,
                 close_tx,
+                metrics,
             }),
         }
     }
@@ -67,6 +80,8 @@ impl WsServer {
         Router::new()
             .route("/", get(ws_handler))
             .route("/healthz", get(healthz_handler))
+            .route("/readyz", get(readyz_handler))
+            .route("/status", get(status_handler))
             .with_state(self.clone())
     }
 
@@ -102,6 +117,18 @@ impl WsServer {
 
 async fn healthz_handler() -> &'static str {
     "OK"
+}
+
+async fn readyz_handler(State(server): State<WsServer>) -> impl IntoResponse {
+    if server.inner.metrics.exchange_connected() {
+        (StatusCode::OK, "READY")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "EXCHANGE_NOT_CONNECTED")
+    }
+}
+
+async fn status_handler(State(server): State<WsServer>) -> axum::Json<crate::metrics::StatusSnapshot> {
+    axum::Json(server.inner.metrics.snapshot(server.connection_count()))
 }
 
 async fn ws_handler(

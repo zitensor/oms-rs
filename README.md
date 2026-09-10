@@ -21,6 +21,9 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 一个 mpsc channel，REST 调用在独立 task 并发执行后经 channel 回灌，
 使状态转换只发生在一处。
 
+`GET /status` 返回私有 WebSocket、策略连接数以及每 10 秒生成的 OMS 内存挂单快照；
+快照最多携带 100 条挂单明细，不会从监控请求直接调用交易所 REST API。
+
 ```
 策略端 Broker ──ws──> ws_server ──┐
 交易所私有 WS ────────────────────┤──> CoreEvent mpsc ──> OmsCore actor
@@ -106,6 +109,24 @@ chmod 600 ~/.oms-rs/nacos.env
 并兼容读取 `infrastructure/nacos-data/snapshot/` 下的既有快照。
 
 ## 运行
+
+### TradingUnit（K3s 新部署）
+
+OMS 以 PostgreSQL 中的 TradingUnit 作为唯一业务身份。默认监听
+`0.0.0.0:8000`，端口可由 Trading Control 覆盖：
+
+```bash
+export DATABASE_URL='postgresql://oms_runtime:***@postgres/trading_control'
+export OMS_CREDENTIAL_MASTER_KEY='base64-encoded-32-byte-key'
+oms-rs --trading-unit-id tu_okx_alpha_swap --port 8000
+```
+
+只有 TradingUnit、基金、账户均为 `ENABLED`，且账户存在唯一的 ACTIVE
+交易 Key 时才能启动。`/healthz` 只表示进程存活，`/readyz` 仅在交易所私有
+WebSocket 已连接后返回 200。
+
+旧的 `--config_nacos` 和 `--config_file` 参数暂时保留，供存量 Deployment
+迁移使用。
 
 启动参数与 Python 版完全一致：
 

@@ -98,13 +98,14 @@ impl ExchangeAdapter for BinanceAdapter {
         }
     }
 
-    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>) {
-        let wss = BinanceWss::new(
+    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>, metrics: Arc<crate::metrics::ServiceMetrics>) {
+        let wss = BinanceWss::new_with_metrics(
             self.wss_url.clone(),
             self.api_key.clone(),
             self.secret_key.clone(),
             self.product_type.clone(),
             self.rest.clone(),
+            metrics,
         );
         tokio::spawn(async move { wss.run(tx).await });
     }

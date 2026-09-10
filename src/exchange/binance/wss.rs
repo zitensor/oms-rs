@@ -20,6 +20,7 @@ use crate::constants::{PRODUCT_BINANCE_SPOT, STATE_CLOSED, STATE_OPEN};
 use crate::core::order::now_ms;
 use crate::exchange::types::{AdapterError, OrderUpdate};
 use crate::exchange::ws::{WsClient, WsFrame};
+use crate::metrics::ServiceMetrics;
 
 const RECONNECT_WAIT_SECS: u64 = 3;
 const RECV_TIMEOUT_SECS: u64 = 30;
@@ -33,6 +34,7 @@ pub struct BinanceWss {
     secret_key: String,
     product_type: String,
     rest: Arc<BinanceRest>,
+    metrics: Arc<ServiceMetrics>,
 }
 
 impl BinanceWss {
@@ -43,12 +45,24 @@ impl BinanceWss {
         product_type: String,
         rest: Arc<BinanceRest>,
     ) -> Self {
+        Self::new_with_metrics(url, api_key, secret_key, product_type, rest, Arc::new(ServiceMetrics::default()))
+    }
+
+    pub fn new_with_metrics(
+        url: String,
+        api_key: String,
+        secret_key: String,
+        product_type: String,
+        rest: Arc<BinanceRest>,
+        metrics: Arc<ServiceMetrics>,
+    ) -> Self {
         Self {
             url,
             api_key,
             secret_key,
             product_type,
             rest,
+            metrics,
         }
     }
 
@@ -95,7 +109,9 @@ impl BinanceWss {
             return;
         }
         info!("binance spot user data stream subscribed");
+        self.metrics.set_exchange_connected(true);
         self.receive_loop(&mut ws, tx, false).await;
+        self.metrics.set_exchange_connected(false);
         ws.disconnect().await;
     }
 
@@ -151,7 +167,9 @@ impl BinanceWss {
             return;
         }
 
+        self.metrics.set_exchange_connected(true);
         self.receive_loop(&mut ws, tx, true).await;
+        self.metrics.set_exchange_connected(false);
         ws.disconnect().await;
         if let Err(e) = self.rest.close_listen_key().await {
             warn!("cannot close Binance listenKey: {}", e);

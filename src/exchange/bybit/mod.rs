@@ -88,12 +88,13 @@ impl ExchangeAdapter for BybitAdapter {
         }
     }
 
-    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>) {
-        let wss = BybitWss::new(
+    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>, metrics: Arc<crate::metrics::ServiceMetrics>) {
+        let wss = BybitWss::new_with_metrics(
             self.wss_url.clone(),
             self.api_key.clone(),
             self.secret_key.clone(),
             &self.product_type,
+            metrics,
         );
         tokio::spawn(async move { wss.run(tx).await });
     }

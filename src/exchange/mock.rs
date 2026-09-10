@@ -114,7 +114,7 @@ impl ExchangeAdapter for MockAdapter {
         pop_front(&self.info, None)
     }
 
-    fn spawn_order_update_stream(&self, _tx: mpsc::UnboundedSender<OrderUpdate>) {
+    fn spawn_order_update_stream(&self, _tx: mpsc::UnboundedSender<OrderUpdate>, _metrics: Arc<crate::metrics::ServiceMetrics>) {
         // 测试里直接投递 CoreEvent::ExchangeUpdate，无需真实流
     }
 }

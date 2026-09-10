@@ -107,8 +107,8 @@ impl ExchangeAdapter for KucoinAdapter {
         }
     }
 
-    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>) {
-        let wss = KucoinWss::new(self.rest.clone(), self.market);
+    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>, metrics: Arc<crate::metrics::ServiceMetrics>) {
+        let wss = KucoinWss::new_with_metrics(self.rest.clone(), self.market, metrics);
         tokio::spawn(async move { wss.run(tx).await });
     }
 }

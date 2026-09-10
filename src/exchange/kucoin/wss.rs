@@ -16,6 +16,7 @@ use super::symbols::PositionTable;
 use crate::core::order::now_ms;
 use crate::exchange::types::{OrderUpdate, TOPIC_CUMULATIVE};
 use crate::exchange::ws::{WsClient, WsFrame};
+use crate::metrics::ServiceMetrics;
 
 pub const TOPIC_FUT_ORDERS: &str = "/contractMarket/tradeOrders";
 pub const TOPIC_FUT_POSITION: &str = "/contract/positionAll";
@@ -50,15 +51,21 @@ pub struct KucoinWss {
     rest: Arc<KucoinRest>,
     market: Market,
     positions: Arc<RwLock<PositionTable>>,
+    metrics: Arc<ServiceMetrics>,
 }
 
 impl KucoinWss {
     pub fn new(rest: Arc<KucoinRest>, market: Market) -> Self {
+        Self::new_with_metrics(rest, market, Arc::new(ServiceMetrics::default()))
+    }
+
+    pub fn new_with_metrics(rest: Arc<KucoinRest>, market: Market, metrics: Arc<ServiceMetrics>) -> Self {
         let positions = rest.positions.clone();
         Self {
             rest,
             market,
             positions,
+            metrics,
         }
     }
 
@@ -149,6 +156,7 @@ impl KucoinWss {
                 ws.disconnect().await;
                 continue;
             }
+            self.metrics.set_exchange_connected(true);
 
             // SDK websocket.py:46 —— 连上先 ping 一次
             let _ = ws.send_json(&ping_frame()).await;
@@ -191,6 +199,7 @@ impl KucoinWss {
                 attempts = 0;
             }
 
+            self.metrics.set_exchange_connected(false);
             ws.disconnect().await;
             warn!("kucoin private ws disconnected, reconnecting");
         }

@@ -49,6 +49,7 @@ pub const SIMULATED_WSS_API_FUT_BINANCE: &str = "wss://dstream.binancefuture.com
 pub struct OmsConfig {
     #[serde(default = "default_ip")]
     pub ip: String,
+    #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default)]
     pub account: String,
@@ -94,7 +95,11 @@ pub struct OmsConfig {
 }
 
 fn default_ip() -> String {
-    "127.0.0.1".to_string()
+    "0.0.0.0".to_string()
+}
+
+fn default_port() -> u16 {
+    8000
 }
 
 fn default_log_level() -> u32 {

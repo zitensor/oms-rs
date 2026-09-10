@@ -16,7 +16,7 @@ pub mod order_pool;
 pub mod rest_outcome;
 pub mod send_order;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -26,6 +26,7 @@ use tracing::info;
 use crate::exchange::types::OrderUpdate;
 use crate::exchange::Adapter;
 use crate::protocol::ClientRequest;
+use crate::metrics::{OpenOrderSnapshot, OrderSnapshot, ServiceMetrics};
 use id_card::OrderIdCardPack;
 use order_pool::{ConnKey, OrderPool};
 use rest_outcome::RestOutcome;
@@ -43,6 +44,8 @@ pub enum CoreEvent {
     CacheTick,
     /// 客户端断连
     ClientClosed(String),
+    /// 低频生成只读监控快照，不在 HTTP 请求线程中扫描订单状态。
+    MetricsTick,
 }
 
 /// 发消息给策略端的出口。抽成 trait 以便测试时捕获输出。
@@ -114,6 +117,7 @@ pub struct OmsCore<S: ClientSink> {
     pub adapter: Arc<Adapter>,
     /// REST task 把结果回灌到这里
     pub event_tx: mpsc::UnboundedSender<CoreEvent>,
+    pub metrics: Arc<ServiceMetrics>,
 }
 
 impl<S: ClientSink> OmsCore<S> {
@@ -121,6 +125,15 @@ impl<S: ClientSink> OmsCore<S> {
         sink: Arc<S>,
         adapter: Arc<Adapter>,
         event_tx: mpsc::UnboundedSender<CoreEvent>,
+    ) -> Self {
+        Self::new_with_metrics(sink, adapter, event_tx, Arc::new(ServiceMetrics::default()))
+    }
+
+    pub fn new_with_metrics(
+        sink: Arc<S>,
+        adapter: Arc<Adapter>,
+        event_tx: mpsc::UnboundedSender<CoreEvent>,
+        metrics: Arc<ServiceMetrics>,
     ) -> Self {
         let mut orders = HashMap::new();
         // orderService.py:147 —— self.orders = {None: OrderPool(None)}
@@ -132,6 +145,7 @@ impl<S: ClientSink> OmsCore<S> {
             sink,
             adapter,
             event_tx,
+            metrics,
         }
     }
 
@@ -155,7 +169,59 @@ impl<S: ClientSink> OmsCore<S> {
                 // OrderPool 故意保留以便 client 用同 session 重连后续用上下文。
                 info!("client {} closed, keeping its order pool", conn_id);
             }
+            CoreEvent::MetricsTick => self.publish_metrics(),
         }
+    }
+
+    fn publish_metrics(&self) {
+        const MAX_VISIBLE_ORDERS: usize = 100;
+        let pending_orders = self
+            .orders
+            .values()
+            .map(|pool| pool.strategy_intended_orders.len())
+            .sum();
+        let open_orders = self
+            .orders
+            .values()
+            .map(|pool| pool.exchange_open_orders.len())
+            .sum();
+        // 只保留最新的 100 个引用，避免为了监控先复制全部订单。遍历为 O(n)，
+        // 额外内存和字符串复制严格限制在 MAX_VISIBLE_ORDERS 内。
+        let mut recent_orders = BTreeMap::new();
+        for (index, order) in self
+            .orders
+            .values()
+            .flat_map(|pool| pool.exchange_open_orders.values())
+            .enumerate()
+        {
+            recent_orders.insert((order.last_update_timestamp, index), order);
+            if recent_orders.len() > MAX_VISIBLE_ORDERS {
+                recent_orders.pop_first();
+            }
+        }
+        let visible_open_orders: Vec<OpenOrderSnapshot> = recent_orders
+            .into_iter()
+            .rev()
+            .map(|(_, order)| OpenOrderSnapshot {
+                strategy_order_id: order.strategy_order_id.clone(),
+                exchange_order_id: order.exchange_order_id.clone(),
+                symbol: order.symbol.clone(),
+                side: order.side.clone(),
+                price: order.price.clone(),
+                size: order.size.clone(),
+                unfilled_amount: order.unfilled_amount.clone(),
+                state: order.state.clone(),
+                strategy: order.strategy.clone(),
+                last_update_timestamp: order.last_update_timestamp,
+            })
+            .collect();
+        self.metrics.update_orders(OrderSnapshot {
+            pending_orders,
+            open_orders,
+            truncated: open_orders > visible_open_orders.len(),
+            visible_open_orders,
+            updated_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+        });
     }
 
     /// orderService.py:319-329 —— on_client_message

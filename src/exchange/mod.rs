@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::config::OmsConfig;
 use crate::core::order::Order;
+use crate::metrics::ServiceMetrics;
 use types::{AdapterError, CancelOutcome, CancelRequest, OrderUpdate};
 
 /// 对应 base_client.py::BaseExchWorker 中 orderService 实际调用的方法。
@@ -40,7 +41,11 @@ pub trait ExchangeAdapter: Send + Sync {
 
     /// 启动私有 WS 订阅循环，把归一化后的订单事件推入 tx。
     /// 内部自带重连，永不返回。
-    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>);
+    fn spawn_order_update_stream(
+        &self,
+        tx: mpsc::UnboundedSender<OrderUpdate>,
+        metrics: std::sync::Arc<ServiceMetrics>,
+    );
 }
 
 /// 静态分发，避免 Box<dyn> 的动态开销与生命周期噪音
@@ -89,14 +94,14 @@ impl ExchangeAdapter for Adapter {
         }
     }
 
-    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>) {
+    fn spawn_order_update_stream(&self, tx: mpsc::UnboundedSender<OrderUpdate>, metrics: std::sync::Arc<ServiceMetrics>) {
         match self {
-            Adapter::Bybit(a) => a.spawn_order_update_stream(tx),
-            Adapter::Binance(a) => a.spawn_order_update_stream(tx),
-            Adapter::Kucoin(a) => a.spawn_order_update_stream(tx),
-            Adapter::Okex(a) => a.spawn_order_update_stream(tx),
+            Adapter::Bybit(a) => a.spawn_order_update_stream(tx, metrics),
+            Adapter::Binance(a) => a.spawn_order_update_stream(tx, metrics),
+            Adapter::Kucoin(a) => a.spawn_order_update_stream(tx, metrics),
+            Adapter::Okex(a) => a.spawn_order_update_stream(tx, metrics),
             #[cfg(any(test, feature = "test-util"))]
-            Adapter::Mock(a) => a.spawn_order_update_stream(tx),
+            Adapter::Mock(a) => a.spawn_order_update_stream(tx, metrics),
         }
     }
 }
