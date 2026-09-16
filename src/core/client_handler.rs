@@ -339,7 +339,7 @@ mod tests {
     /// "Parameter clOrdId error" 整单拒掉（实测 demo 盘下单失败）。
     #[test]
     fn client_order_id_is_alphanumeric_for_okx() {
-        for strategy in ["St_Maker-Depth", "qts_crossex_btc", "a.b c", "策略"] {
+        for strategy in ["St_Maker-Depth", "ulixes_crossex_btc", "a.b c", "策略"] {
             let id = gen_client_order_id(strategy, 1745813731288474);
             assert!(
                 id.chars().all(|c| c.is_ascii_alphanumeric()),
@@ -361,8 +361,8 @@ mod tests {
     /// 同一策略连续下单必须拿到不同的 id，否则会被判重复委托。
     #[test]
     fn client_order_id_unique_across_timestamps() {
-        let a = gen_client_order_id("qts_crossex_btc", 1745813731288474);
-        let b = gen_client_order_id("qts_crossex_btc", 1745813731288475);
+        let a = gen_client_order_id("ulixes_crossex_btc", 1745813731288474);
+        let b = gen_client_order_id("ulixes_crossex_btc", 1745813731288475);
         assert_ne!(a, b);
     }
 
