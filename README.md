@@ -13,6 +13,11 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 | KuCoin | `fut` / `spot` | spot 实为 margin HF（`autoBorrow`/`autoRepay`） |
 | OKEX | `spot` / `swap` / `fut` / `option` | 全部走 V5 API，合约按 `posSide` 开平仓 |
 
+从 v0.3.8 起，Bybit `linear` 的 `offset=CLOSE`（忽略大小写）在下单时强制映射为
+`reduceOnly=true`，买入平空和卖出平多都适用，即使请求另带 `reduce_only=false`。
+这让平仓请求明确只能减少已有仓位，不能反向开仓。`OPEN`、未指定 `offset`、
+Bybit 现货/杠杆现货，以及其他交易所的下单参数保持原有行为。
+
 设计文档：[docs/superpowers/specs/2026-08-16-rust-oms-design.md](docs/superpowers/specs/2026-08-16-rust-oms-design.md)
 
 ## 架构

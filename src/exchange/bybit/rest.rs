@@ -5,7 +5,7 @@ use tracing::{error, info};
 
 use super::sign::{gen_signature, urlencode_pairs, RECV_WINDOW};
 use super::wss::format_wss_order_info;
-use crate::constants::{PRODUCT_BYBIT_SPOT, PRODUCT_BYBIT_SPOT_MARGIN};
+use crate::constants::{PRODUCT_BYBIT_LINEAR, PRODUCT_BYBIT_SPOT, PRODUCT_BYBIT_SPOT_MARGIN};
 use crate::core::order::{now_ms, Order};
 use crate::exchange::http::client;
 use crate::exchange::types::{AdapterError, CancelOutcome, OrderUpdate};
@@ -26,7 +26,12 @@ pub struct BybitRest {
 }
 
 impl BybitRest {
-    pub fn new(base_url: String, api_key: String, secret_key: String, product_type: String) -> Self {
+    pub fn new(
+        base_url: String,
+        api_key: String,
+        secret_key: String,
+        product_type: String,
+    ) -> Self {
         // client.py:241-244 —— margin 在接口层面等同 spot
         let product_t = if product_type == PRODUCT_BYBIT_SPOT_MARGIN {
             PRODUCT_BYBIT_SPOT.to_string()
@@ -113,6 +118,16 @@ impl BybitRest {
 
     /// client.py:278-305
     pub async fn place_order(&self, o: &Order) -> Result<String, AdapterError> {
+        let params = self.build_order_params(o);
+        let res = self.post(BYBIT_API_ORDER, &params).await?;
+        // client.py:302-305
+        match res.get("result").and_then(|r| r.get("orderId")) {
+            Some(Value::String(oid)) => Ok(oid.clone()),
+            _ => Err(AdapterError::Exchange(res.to_string())),
+        }
+    }
+
+    fn build_order_params(&self, o: &Order) -> Value {
         // client.py:281-288
         let side = if o.side.eq_ignore_ascii_case("SELL") {
             "Sell"
@@ -141,12 +156,18 @@ impl BybitRest {
             params["category"] = json!(PRODUCT_BYBIT_SPOT);
         }
 
-        let res = self.post(BYBIT_API_ORDER, &params).await?;
-        // client.py:302-305
-        match res.get("result").and_then(|r| r.get("orderId")) {
-            Some(Value::String(oid)) => Ok(oid.clone()),
-            _ => Err(AdapterError::Exchange(res.to_string())),
+        // CLOSE is an instruction to reduce an existing derivatives position.
+        // A plain opposite-side order can otherwise be rejected at a risk limit,
+        // or open a reverse position if the requested size exceeds the position.
+        // Keep spot/margin and orders without CLOSE on their existing path.
+        if self.product_type == PRODUCT_BYBIT_LINEAR
+            && o.offset
+                .as_deref()
+                .is_some_and(|offset| offset.eq_ignore_ascii_case("CLOSE"))
+        {
+            params["reduceOnly"] = json!(true);
         }
+        params
     }
 
     /// client.py:319-335
@@ -204,11 +225,9 @@ impl BybitRest {
                 }
             }
             // Python 的 except 分支只填 msg，code 保持初始 "-1"
-            Err(e) => CancelOutcome::unknown(
-                exchange_order_id.to_string(),
-                String::new(),
-                e.to_string(),
-            ),
+            Err(e) => {
+                CancelOutcome::unknown(exchange_order_id.to_string(), String::new(), e.to_string())
+            }
         }
     }
 
@@ -238,11 +257,9 @@ impl BybitRest {
                     CancelOutcome::retry(String::new(), client_order_id.to_string())
                 }
             }
-            Err(e) => CancelOutcome::unknown(
-                String::new(),
-                client_order_id.to_string(),
-                e.to_string(),
-            ),
+            Err(e) => {
+                CancelOutcome::unknown(String::new(), client_order_id.to_string(), e.to_string())
+            }
         }
     }
 }
@@ -264,6 +281,130 @@ mod tests {
             "sec".into(),
             product.into(),
         )
+    }
+
+    fn order(side: &str, offset: Option<&str>) -> Order {
+        Order {
+            symbol: "BRUSDT".into(),
+            side: side.into(),
+            offset: offset.map(str::to_string),
+            price: "1.21".into(),
+            size: "82".into(),
+            order_type: "POST_ONLY".into(),
+            client_order_id: "close-test".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn linear_close_is_reduce_only_for_both_sides_and_all_existing_order_types() {
+        for side in ["BUY", "SELL"] {
+            for offset in ["CLOSE", "close", "Close"] {
+                for kind in ["POST_ONLY", "IOC", "GTC"] {
+                    let mut o = order(side, Some(offset));
+                    o.order_type = kind.into();
+                    // An explicit CLOSE must not silently become an opening order.
+                    o.reduce_only = Some(false);
+                    let params = rest("linear").build_order_params(&o);
+                    assert_eq!(params["reduceOnly"], true);
+                    assert_eq!(params["qty"], "82");
+                    assert_eq!(params["price"], "1.21");
+                    assert_eq!(params["side"], if side == "BUY" { "Buy" } else { "Sell" });
+                    assert_eq!(
+                        params["timeInForce"],
+                        match kind {
+                            "POST_ONLY" => "PostOnly",
+                            "IOC" => "IOC",
+                            _ => "GTC",
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linear_open_and_missing_offset_keep_the_existing_request() {
+        for offset in [None, Some("OPEN"), Some("open"), Some("")] {
+            let params = rest("linear").build_order_params(&order("SELL", offset));
+            assert_eq!(
+                params,
+                json!({
+                    "category": "linear", "symbol": "BRUSDT", "side": "Sell",
+                    "orderType": "Limit", "price": "1.21", "qty": "82",
+                    "timeInForce": "PostOnly", "orderLinkId": "close-test",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn spot_and_margin_close_do_not_send_derivatives_flags() {
+        for product in ["spot", "margin"] {
+            let mut o = order("SELL", Some("CLOSE"));
+            o.reduce_only = Some(true);
+            let params = rest(product).build_order_params(&o);
+            assert!(params.get("reduceOnly").is_none());
+            assert!(params.get("positionIdx").is_none());
+            assert_eq!(params["category"], "spot");
+            if product == "margin" {
+                assert_eq!(params["isLeverage"], 1);
+            } else {
+                assert!(params.get("isLeverage").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_request_reaches_exchange_with_reduce_only_and_open_is_unchanged() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let app = Router::new().route(
+            BYBIT_API_ORDER,
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(body.clone());
+                    // Model the observed risk-tier rejection at the HTTP boundary.
+                    if body["side"] == "Buy" && body["reduceOnly"] != true {
+                        Json(json!({"retCode":110090,"retMsg":"only reduce-only orders allowed","result":{}}))
+                    } else {
+                        Json(json!({"retCode":0,"retMsg":"OK","result":{"orderId":"accepted-order"}}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = BybitRest::new(
+            url,
+            "test-key".into(),
+            "test-secret".into(),
+            "linear".into(),
+        );
+        assert_eq!(
+            client
+                .place_order(&order("BUY", Some("CLOSE")))
+                .await
+                .unwrap(),
+            "accepted-order",
+        );
+        assert_eq!(
+            client
+                .place_order(&order("SELL", Some("OPEN")))
+                .await
+                .unwrap(),
+            "accepted-order",
+        );
+        let bodies = received.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["reduceOnly"], true);
+        assert!(bodies[1].get("reduceOnly").is_none());
+        server.abort();
     }
 
     #[test]
