@@ -8,7 +8,7 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 
 | 交易所 | product_type | 说明 |
 |---|---|---|
-| Bybit | `spot` / `linear` / `margin` | margin 走 `category=spot` + `isLeverage=1` |
+| Bybit | `spot` / `linear` / `margin` | margin 按交易对及账户类型选择 `isLeverage=1/0`，均走 `category=spot` |
 | Binance | `spot` / `swap` / `fut` | spot / USDⓈ-M / COIN-M；可选统一账户 spot/UM |
 | KuCoin | `fut` / `spot` | spot 实为 margin HF（`autoBorrow`/`autoRepay`） |
 | OKEX | `spot` / `swap` / `fut` / `option` | 全部走 V5 API，合约按 `posSide` 开平仓 |
@@ -19,6 +19,22 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 Bybit 现货/杠杆现货，以及其他交易所的下单参数保持原有行为。
 
 设计文档：[docs/superpowers/specs/2026-08-16-rust-oms-design.md](docs/superpowers/specs/2026-08-16-rust-oms-design.md)
+
+## Bybit 现货下单模式（v0.3.10）
+
+`SPOT + MARGIN` 的 OMS 在下单前读取 Bybit `/v5/market/instruments-info`：
+`both` 支持杠杆，`utaOnly` 仅统一账户支持，`normalSpotOnly` 仅普通账户支持，
+`none` 使用普通现货。账户类型来自 TradingUnit 关联账户的 `unified_margin`
+（旧 JSON 配置对应 `uni_account`）。支持时发送 `isLeverage=1`，不支持时发送 `0`。
+`CASH` 交易单元仍始终使用普通现货，合约下单不受此逻辑影响。
+
+支持信息按币种缓存 30 秒，同币种并发查询合并。查询超时、错误或字段未知时阻止
+该次下单，不把未知状态解释为普通现货。收到 170344 会清除缓存，供下一次新订单
+重新查询；不会自动重发当前订单。日志 `Bybit spot order mode selected` 包含
+symbol、client_order_id 和 is_leverage，便于确认实际路径。
+
+普通现货仍需足额余额；此功能不自动借款后再走现金订单，也不修改已有资产、
+挂单或交易所账户模式。Bybit 的借款权限、抵押品及额度限制仍由交易所校验。
 
 ## 架构
 

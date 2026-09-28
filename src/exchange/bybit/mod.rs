@@ -2,6 +2,7 @@
 
 pub mod rest;
 pub mod sign;
+mod spot_margin;
 pub mod wss;
 
 use std::sync::Arc;
@@ -45,6 +46,7 @@ impl BybitAdapter {
                 cfg.api_key.clone(),
                 cfg.secret_key.clone(),
                 cfg.product_type.clone(),
+                cfg.uni_account,
             )),
             wss_url: cfg.wss_private_url(),
             api_key: cfg.api_key.clone(),

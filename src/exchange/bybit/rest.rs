@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use tracing::{error, info};
 
 use super::sign::{gen_signature, urlencode_pairs, RECV_WINDOW};
+use super::spot_margin::SpotMarginSupport;
 use super::wss::format_wss_order_info;
 use crate::constants::{PRODUCT_BYBIT_LINEAR, PRODUCT_BYBIT_SPOT, PRODUCT_BYBIT_SPOT_MARGIN};
 use crate::core::order::{now_ms, Order};
@@ -23,6 +24,8 @@ pub struct BybitRest {
     product_type: String,
     /// 接口参数用的 category：margin 也要传 spot（client.py:242-244）
     product_t: String,
+    unified_account: bool,
+    spot_margin_support: SpotMarginSupport,
 }
 
 impl BybitRest {
@@ -31,6 +34,7 @@ impl BybitRest {
         api_key: String,
         secret_key: String,
         product_type: String,
+        unified_account: bool,
     ) -> Self {
         // client.py:241-244 —— margin 在接口层面等同 spot
         let product_t = if product_type == PRODUCT_BYBIT_SPOT_MARGIN {
@@ -44,6 +48,8 @@ impl BybitRest {
             secret_key,
             product_type,
             product_t,
+            unified_account,
+            spot_margin_support: SpotMarginSupport::default(),
         }
     }
 
@@ -118,8 +124,24 @@ impl BybitRest {
 
     /// client.py:278-305
     pub async fn place_order(&self, o: &Order) -> Result<String, AdapterError> {
-        let params = self.build_order_params(o);
+        let margin_enabled = if self.product_type == PRODUCT_BYBIT_SPOT_MARGIN {
+            self.spot_margin_support
+                .supported(&self.base_url, &o.symbol, self.unified_account)
+                .await?
+        } else {
+            false
+        };
+        let params = self.build_order_params(o, margin_enabled);
+        if self.product_type == PRODUCT_BYBIT_SPOT_MARGIN {
+            info!(symbol = %o.symbol, client_order_id = %o.client_order_id,
+                is_leverage = u8::from(margin_enabled), "Bybit spot order mode selected");
+        }
         let res = self.post(BYBIT_API_ORDER, &params).await?;
+        // Invalidate stale capability after an explicit margin rejection; never resubmit
+        // a possibly accepted/timed-out order under another mode.
+        if res["retCode"].as_i64() == Some(170344) {
+            self.spot_margin_support.invalidate(&o.symbol).await;
+        }
         // client.py:302-305
         match res.get("result").and_then(|r| r.get("orderId")) {
             Some(Value::String(oid)) => Ok(oid.clone()),
@@ -127,7 +149,7 @@ impl BybitRest {
         }
     }
 
-    fn build_order_params(&self, o: &Order) -> Value {
+    fn build_order_params(&self, o: &Order, margin_enabled: bool) -> Value {
         // client.py:281-288
         let side = if o.side.eq_ignore_ascii_case("SELL") {
             "Sell"
@@ -152,7 +174,7 @@ impl BybitRest {
         });
         // client.py:295-297 —— margin 借贷单
         if self.product_type == PRODUCT_BYBIT_SPOT_MARGIN {
-            params["isLeverage"] = json!(1);
+            params["isLeverage"] = json!(u8::from(margin_enabled));
             params["category"] = json!(PRODUCT_BYBIT_SPOT);
         }
 
@@ -280,6 +302,7 @@ mod tests {
             "key".into(),
             "sec".into(),
             product.into(),
+            true,
         )
     }
 
@@ -305,7 +328,7 @@ mod tests {
                     o.order_type = kind.into();
                     // An explicit CLOSE must not silently become an opening order.
                     o.reduce_only = Some(false);
-                    let params = rest("linear").build_order_params(&o);
+                    let params = rest("linear").build_order_params(&o, true);
                     assert_eq!(params["reduceOnly"], true);
                     assert_eq!(params["qty"], "82");
                     assert_eq!(params["price"], "1.21");
@@ -326,7 +349,7 @@ mod tests {
     #[test]
     fn linear_open_and_missing_offset_keep_the_existing_request() {
         for offset in [None, Some("OPEN"), Some("open"), Some("")] {
-            let params = rest("linear").build_order_params(&order("SELL", offset));
+            let params = rest("linear").build_order_params(&order("SELL", offset), false);
             assert_eq!(
                 params,
                 json!({
@@ -343,7 +366,7 @@ mod tests {
         for product in ["spot", "margin"] {
             let mut o = order("SELL", Some("CLOSE"));
             o.reduce_only = Some(true);
-            let params = rest(product).build_order_params(&o);
+            let params = rest(product).build_order_params(&o, true);
             assert!(params.get("reduceOnly").is_none());
             assert!(params.get("positionIdx").is_none());
             assert_eq!(params["category"], "spot");
@@ -385,6 +408,7 @@ mod tests {
             "test-key".into(),
             "test-secret".into(),
             "linear".into(),
+            true,
         );
         assert_eq!(
             client
@@ -422,5 +446,110 @@ mod tests {
         assert!(!is_cancel_ok(&json!({})));
         // retCode 是字符串时不应误判为成功
         assert!(!is_cancel_ok(&json!({"retMsg":"OK","retCode":"0"})));
+    }
+    #[tokio::test]
+    async fn spot_mode_is_selected_before_exactly_one_order_submission() {
+        use axum::{
+            extract::Query,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::{
+            collections::HashMap,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc, Mutex,
+            },
+        };
+        for (product, flag, leverage) in [
+            ("margin", "utaOnly", Some(1)),
+            ("margin", "none", Some(0)),
+            ("spot", "utaOnly", None),
+        ] {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let captured = received.clone();
+            let gets = Arc::new(AtomicUsize::new(0));
+            let get_count = gets.clone();
+            let app = Router::new()
+                .route("/v5/market/instruments-info", get(move |Query(query): Query<HashMap<String,String>>| {
+                    get_count.fetch_add(1,Ordering::SeqCst);
+                    async move {
+                        assert_eq!(query["category"], "spot");
+                        assert_eq!(query["symbol"], "BRUSDT");
+                        Json(json!({"retCode":0,"result":{"category":"spot","list":[{"symbol":"BRUSDT","marginTrading":flag}]}}))
+                    }
+                }))
+                .route(BYBIT_API_ORDER, post(move |Json(body): Json<Value>| {
+                    captured.lock().unwrap().push(body);
+                    async { Json(json!({"retCode":0,"result":{"orderId":"accepted"}})) }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = BybitRest::new(url, "key".into(), "secret".into(), product.into(), true);
+            for side in ["BUY", "SELL"] {
+                assert_eq!(
+                    client.place_order(&order(side, None)).await.unwrap(),
+                    "accepted"
+                );
+            }
+            let bodies = received.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            for body in bodies.iter() {
+                assert_eq!(body["category"], "spot");
+                assert_eq!(body.get("isLeverage").and_then(Value::as_u64), leverage);
+                assert_eq!(body["qty"], "82");
+                assert_eq!(body["price"], "1.21");
+                assert_eq!(body["orderLinkId"], "close-test");
+                assert!(body.get("reduceOnly").is_none());
+            }
+            assert_eq!(
+                gets.load(Ordering::SeqCst),
+                usize::from(product == "margin")
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_capability_blocks_submission_and_exchange_rejections_are_not_retried() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for metadata_ok in [false, true] {
+            let posts = Arc::new(AtomicUsize::new(0));
+            let post_count = posts.clone();
+            let gets = Arc::new(AtomicUsize::new(0));
+            let get_count = gets.clone();
+            let app=Router::new()
+                .route("/v5/market/instruments-info",get(move || {
+                    get_count.fetch_add(1,Ordering::SeqCst);
+                    async move {Json(if metadata_ok {
+                        json!({"retCode":0,"result":{"category":"spot","list":[{"symbol":"BRUSDT","marginTrading":"utaOnly"}]}})
+                    } else { json!({"retCode":10006,"retMsg":"Too many visits"}) })}
+                }))
+                .route(BYBIT_API_ORDER,post(move || {
+                    post_count.fetch_add(1,Ordering::SeqCst);
+                    async {Json(json!({"retCode":170344,"retMsg":"Symbol is not supported on Margin Trading.","result":{}}))}
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = BybitRest::new(url, "key".into(), "secret".into(), "margin".into(), true);
+            for attempt in 1..=2 {
+                assert!(client.place_order(&order("BUY", None)).await.is_err());
+                assert_eq!(
+                    posts.load(Ordering::SeqCst),
+                    if metadata_ok { attempt } else { 0 }
+                );
+                assert_eq!(gets.load(Ordering::SeqCst), attempt);
+            }
+            server.abort();
+        }
     }
 }
