@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::rest::{value_text, BinanceRest};
 use super::sign::sign_ws_params;
-use crate::constants::{PRODUCT_BINANCE_SPOT, STATE_CLOSED, STATE_OPEN};
+use crate::constants::{PRODUCT_BINANCE_MARGIN, PRODUCT_BINANCE_SPOT, STATE_CLOSED, STATE_OPEN};
 use crate::core::order::now_ms;
 use crate::exchange::types::{AdapterError, OrderUpdate};
 use crate::exchange::ws::{WsClient, WsFrame};
@@ -28,6 +28,26 @@ const SILENCE_TIMEOUT_SECS: u64 = 5 * 60;
 const LISTEN_KEY_KEEPALIVE_SECS: u64 = 30 * 60;
 const SPOT_SUBSCRIBE_TIMEOUT_SECS: u64 = 5;
 
+/// Both wallets must be subscribed before the combined OMS reports connected.
+pub struct StreamConnectivity {
+    states: std::sync::Mutex<[bool; 2]>,
+    metrics: Arc<ServiceMetrics>,
+}
+impl StreamConnectivity {
+    pub fn new(metrics: Arc<ServiceMetrics>) -> Self {
+        Self {
+            states: std::sync::Mutex::new([false; 2]),
+            metrics,
+        }
+    }
+    fn set(&self, index: usize, connected: bool) {
+        let mut states = self.states.lock().unwrap();
+        states[index] = connected;
+        self.metrics
+            .set_exchange_connected(states.iter().all(|v| *v));
+    }
+}
+
 pub struct BinanceWss {
     url: String,
     api_key: String,
@@ -35,6 +55,7 @@ pub struct BinanceWss {
     product_type: String,
     rest: Arc<BinanceRest>,
     metrics: Arc<ServiceMetrics>,
+    connectivity: Option<(Arc<StreamConnectivity>, usize)>,
 }
 
 impl BinanceWss {
@@ -45,7 +66,14 @@ impl BinanceWss {
         product_type: String,
         rest: Arc<BinanceRest>,
     ) -> Self {
-        Self::new_with_metrics(url, api_key, secret_key, product_type, rest, Arc::new(ServiceMetrics::default()))
+        Self::new_with_metrics(
+            url,
+            api_key,
+            secret_key,
+            product_type,
+            rest,
+            Arc::new(ServiceMetrics::default()),
+        )
     }
 
     pub fn new_with_metrics(
@@ -63,6 +91,20 @@ impl BinanceWss {
             product_type,
             rest,
             metrics,
+            connectivity: None,
+        }
+    }
+
+    pub fn with_connectivity(mut self, state: Arc<StreamConnectivity>, index: usize) -> Self {
+        self.connectivity = Some((state, index));
+        self
+    }
+
+    fn set_connected(&self, connected: bool) {
+        if let Some((state, index)) = &self.connectivity {
+            state.set(*index, connected);
+        } else {
+            self.metrics.set_exchange_connected(connected);
         }
     }
 
@@ -84,35 +126,55 @@ impl BinanceWss {
             return;
         }
 
-        let request_id = Uuid::new_v4().to_string();
-        let timestamp = now_ms().to_string();
-        let mut signing = BTreeMap::new();
-        signing.insert("apiKey".to_string(), self.api_key.clone());
-        signing.insert("timestamp".to_string(), timestamp.clone());
-        let signature = sign_ws_params(&self.secret_key, &signing);
-        let subscribe = json!({
-            "id": request_id,
-            "method": "userDataStream.subscribe.signature",
-            "params": {
-                "apiKey": self.api_key,
-                "timestamp": timestamp.parse::<i64>().unwrap_or_default(),
-                "signature": signature
-            }
-        });
-        if !ws.send_json(&subscribe).await {
+        let Some(renew_at) = self.subscribe_ws(&mut ws, tx).await else {
             ws.disconnect().await;
             return;
-        }
-
-        if !self.await_spot_subscription(&mut ws, &request_id, tx).await {
-            ws.disconnect().await;
-            return;
-        }
-        info!("binance spot user data stream subscribed");
-        self.metrics.set_exchange_connected(true);
-        self.receive_loop(&mut ws, tx, false).await;
-        self.metrics.set_exchange_connected(false);
+        };
+        info!(product=%self.product_type, "binance user data stream subscribed");
+        self.set_connected(true);
+        self.receive_loop(&mut ws, tx, false, renew_at).await;
+        self.set_connected(false);
         ws.disconnect().await;
+    }
+
+    async fn subscribe_ws(
+        &self,
+        ws: &mut WsClient,
+        tx: &mpsc::UnboundedSender<OrderUpdate>,
+    ) -> Option<Option<tokio::time::Instant>> {
+        let request_id = Uuid::new_v4().to_string();
+        let (subscribe, renew_at) = if self.rest.uses_margin_token() {
+            let (token, expires) = match self.rest.margin_listen_token().await {
+                Ok(result) => result,
+                Err(_) => {
+                    error!("cannot create Binance cross margin listen token");
+                    return None;
+                }
+            };
+            let renewal_ms = (expires - now_ms() - 60_000).max(1000) as u64;
+            (
+                json!({"id": request_id, "method": "userDataStream.subscribe.listenToken", "params": {"listenToken": token}}),
+                Some(tokio::time::Instant::now() + Duration::from_millis(renewal_ms)),
+            )
+        } else {
+            let timestamp = now_ms();
+            let mut signing = BTreeMap::new();
+            signing.insert("apiKey".to_string(), self.api_key.clone());
+            signing.insert("timestamp".to_string(), timestamp.to_string());
+            let signature = sign_ws_params(&self.secret_key, &signing);
+            (
+                json!({"id": request_id, "method": "userDataStream.subscribe.signature", "params": {
+                    "apiKey": self.api_key, "timestamp": timestamp, "signature": signature
+                }}),
+                None,
+            )
+        };
+        if !ws.send_json(&subscribe).await
+            || !self.await_spot_subscription(ws, &request_id, tx).await
+        {
+            return None;
+        }
+        Some(renew_at)
     }
 
     async fn await_spot_subscription(
@@ -167,9 +229,9 @@ impl BinanceWss {
             return;
         }
 
-        self.metrics.set_exchange_connected(true);
-        self.receive_loop(&mut ws, tx, true).await;
-        self.metrics.set_exchange_connected(false);
+        self.set_connected(true);
+        self.receive_loop(&mut ws, tx, true, None).await;
+        self.set_connected(false);
         ws.disconnect().await;
         if let Err(e) = self.rest.close_listen_key().await {
             warn!("cannot close Binance listenKey: {}", e);
@@ -181,6 +243,7 @@ impl BinanceWss {
         ws: &mut WsClient,
         tx: &mpsc::UnboundedSender<OrderUpdate>,
         keepalive: bool,
+        mut renew_at: Option<tokio::time::Instant>,
     ) {
         let mut last_activity = tokio::time::Instant::now();
         let mut last_keepalive = tokio::time::Instant::now();
@@ -215,6 +278,12 @@ impl BinanceWss {
                 }
             }
 
+            if renew_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                let Some(next) = self.subscribe_ws(ws, tx).await else {
+                    break;
+                };
+                renew_at = next;
+            }
             if keepalive
                 && last_keepalive.elapsed() >= Duration::from_secs(LISTEN_KEY_KEEPALIVE_SECS)
             {
@@ -282,7 +351,7 @@ pub fn normalize_ws_order(order: &Value, product_type: &str) -> Result<OrderUpda
     let unfilled = decimal(&size)? - decimal(&executed_size)?;
     let avg_price = if decimal(&executed_size)? <= Decimal::ZERO {
         "0".to_string()
-    } else if product_type == PRODUCT_BINANCE_SPOT {
+    } else if matches!(product_type, PRODUCT_BINANCE_SPOT | PRODUCT_BINANCE_MARGIN) {
         let quote = decimal(&required_text(order, "Z")?)?;
         if quote > Decimal::ZERO {
             (quote / decimal(&executed_size)?).to_string()
@@ -474,5 +543,101 @@ mod tests {
             assert!(spot_wss().dispatch(&message, &tx));
             assert!(rx.try_recv().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod margin_stream_tests {
+    use super::*;
+    use axum::{
+        extract::{
+            ws::{Message, WebSocketUpgrade},
+            Query, State,
+        },
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn combined_health_requires_both_wallets_and_tracks_disconnects() {
+        let metrics = Arc::new(ServiceMetrics::default());
+        let health = StreamConnectivity::new(metrics.clone());
+        health.set(0, true);
+        assert!(!metrics.exchange_connected());
+        health.set(1, true);
+        assert!(metrics.exchange_connected());
+        health.set(0, false);
+        assert!(!metrics.exchange_connected());
+        health.set(0, true);
+        assert!(metrics.exchange_connected());
+        health.set(1, false);
+        assert!(!metrics.exchange_connected());
+    }
+
+    #[tokio::test]
+    async fn cross_margin_token_subscription_renewal_and_execution_report() {
+        async fn token(
+            State(count): State<Arc<AtomicUsize>>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            assert_eq!(q["isIsolated"], "false");
+            assert!(q.contains_key("timestamp") && q.contains_key("signature"));
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"token":format!("test-token-{index}"),"expirationTime":now_ms()+120_000}))
+        }
+        async fn upgrade(ws: WebSocketUpgrade) -> axum::response::Response {
+            ws.on_upgrade(|mut socket| async move {
+                for index in 0..2 {
+                    let Some(Ok(Message::Text(text))) = socket.recv().await else { panic!("no subscription") };
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(request["method"],"userDataStream.subscribe.listenToken");
+                    assert_eq!(request["params"]["listenToken"],format!("test-token-{index}"));
+                    // An order event arriving before ack must still be forwarded.
+                    let event = json!({"subscriptionId":0,"event":{"e":"executionReport","i":42,"c":"client", "s":"BTCUSDT", "q":"2","z":"1","Z":"123.4","X":"PARTIALLY_FILLED","T":12345}});
+                    socket.send(Message::Text(event.to_string())).await.unwrap();
+                    socket.send(Message::Text(json!({"id":request["id"],"status":200,"result":{"subscriptionId":0}}).to_string())).await.unwrap();
+                }
+            })
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/sapi/v1/userListenToken", post(token))
+            .route("/ws", get(upgrade))
+            .with_state(count.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let rest = Arc::new(
+            BinanceRest::new(
+                format!("http://{addr}"),
+                "key".into(),
+                "secret".into(),
+                "margin".into(),
+                false,
+            )
+            .unwrap(),
+        );
+        let wss = BinanceWss::new(
+            format!("ws://{addr}/ws"),
+            "key".into(),
+            "secret".into(),
+            "margin".into(),
+            rest,
+        );
+        let mut ws = WsClient::new(wss.url.clone());
+        assert!(ws.connect().await);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for _ in 0..2 {
+            assert!(wss.subscribe_ws(&mut ws, &tx).await.unwrap().is_some());
+            let update = rx.recv().await.unwrap();
+            assert_eq!(update.avg_price, "123.4");
+            assert_eq!(update.unfilled_amount, "1");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }

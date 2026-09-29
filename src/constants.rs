@@ -37,6 +37,7 @@ pub const PRODUCT_KUCOIN_FUT: &str = "fut";
 
 // ── Binance 产品类型 (constants.py:20-30) ──────────────────────────
 pub const PRODUCT_BINANCE_SPOT: &str = "spot";
+pub const PRODUCT_BINANCE_MARGIN: &str = "margin";
 /// USDⓈ-M perpetual/futures，Python 版命名为 swap。
 pub const PRODUCT_BINANCE_SWAP: &str = "swap";
 /// COIN-M delivery/perpetual，Python 版命名为 fut。

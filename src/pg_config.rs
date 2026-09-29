@@ -96,6 +96,7 @@ fn adapter_product_type(
         ("bybit", "SPOT", "MARGIN") => "margin",
         ("bybit", "SPOT", _) => "spot",
         ("bybit", "SWAP", _) => "linear",
+        ("binance", "SPOT", "MARGIN") => "margin",
         ("binance", "SPOT", _) => "spot",
         ("binance", "SWAP", _) => "swap",
         ("binance", "FUTURE", _) => "fut",
@@ -150,6 +151,18 @@ fn decrypt(ciphertext: String, encoded_key: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binance_margin_is_explicitly_distinct_from_cash() {
+        assert_eq!(
+            adapter_product_type("binance", "SPOT", "MARGIN").unwrap(),
+            "margin"
+        );
+        assert_eq!(
+            adapter_product_type("binance", "SPOT", "CASH").unwrap(),
+            "spot"
+        );
+    }
 
     #[test]
     fn maps_canonical_products() {

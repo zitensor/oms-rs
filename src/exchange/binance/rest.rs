@@ -8,7 +8,8 @@ use tracing::{error, info};
 
 use super::sign::{encode_query, sign_rest};
 use crate::constants::{
-    PRODUCT_BINANCE_FUT, PRODUCT_BINANCE_SPOT, PRODUCT_BINANCE_SWAP, STATE_CLOSED, STATE_OPEN,
+    PRODUCT_BINANCE_FUT, PRODUCT_BINANCE_MARGIN, PRODUCT_BINANCE_SPOT, PRODUCT_BINANCE_SWAP,
+    STATE_CLOSED, STATE_OPEN,
 };
 use crate::core::order::{now_ms, Order};
 use crate::exchange::http::client;
@@ -37,7 +38,9 @@ impl BinanceRest {
     ) -> Result<Self, String> {
         let (order_path, listen_key_path) = if uni_account {
             match product_type.as_str() {
-                PRODUCT_BINANCE_SPOT => ("/papi/v1/margin/order", Some("/papi/v1/listenKey")),
+                PRODUCT_BINANCE_SPOT | PRODUCT_BINANCE_MARGIN => {
+                    ("/papi/v1/margin/order", Some("/papi/v1/listenKey"))
+                }
                 PRODUCT_BINANCE_SWAP => ("/papi/v1/um/order", Some("/papi/v1/listenKey")),
                 other => {
                     return Err(format!(
@@ -50,6 +53,7 @@ impl BinanceRest {
             match product_type.as_str() {
                 // Spot userDataStream REST listenKey was retired in 2026.
                 PRODUCT_BINANCE_SPOT => ("/api/v3/order", None),
+                PRODUCT_BINANCE_MARGIN => ("/sapi/v1/margin/order", None),
                 PRODUCT_BINANCE_SWAP => ("/fapi/v1/order", Some("/fapi/v1/listenKey")),
                 PRODUCT_BINANCE_FUT => ("/dapi/v1/order", Some("/dapi/v1/listenKey")),
                 other => return Err(format!("unsupported Binance product_type: {}", other)),
@@ -72,7 +76,49 @@ impl BinanceRest {
     }
 
     pub fn is_spot_websocket_api(&self) -> bool {
-        self.product_type == PRODUCT_BINANCE_SPOT && !self.uni_account
+        matches!(
+            self.product_type.as_str(),
+            PRODUCT_BINANCE_SPOT | PRODUCT_BINANCE_MARGIN
+        ) && !self.uni_account
+    }
+
+    pub fn uses_margin_token(&self) -> bool {
+        self.product_type == PRODUCT_BINANCE_MARGIN && !self.uni_account
+    }
+
+    pub(crate) async fn cross_margin_pairs(&self) -> Result<Value, AdapterError> {
+        let response = client()
+            .get(format!("{}/sapi/v1/margin/allPairs", self.base_url))
+            .header(API_KEY_HEADER, &self.api_key)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        Ok(response)
+    }
+
+    pub async fn margin_listen_token(&self) -> Result<(String, i64), AdapterError> {
+        let data = self
+            .request(
+                Method::POST,
+                "/sapi/v1/userListenToken",
+                vec![("isIsolated".into(), "false".into())],
+                true,
+            )
+            .await?;
+        let token = data["token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AdapterError::Parse("margin stream response missing token".into()))?;
+        let expires = data["expirationTime"]
+            .as_i64()
+            .filter(|t| *t > now_ms() + 60_000)
+            .ok_or_else(|| {
+                AdapterError::Parse("margin stream response missing valid expirationTime".into())
+            })?;
+        Ok((token.to_owned(), expires))
     }
 
     pub fn order_path(&self) -> &str {
@@ -144,7 +190,14 @@ impl BinanceRest {
             "GTC" => ("LIMIT", Some("GTC")),
             "IOC" => ("LIMIT", Some("IOC")),
             "MARKET" => ("MARKET", None),
-            "POST_ONLY" if self.product_type == PRODUCT_BINANCE_SPOT => ("LIMIT_MAKER", None),
+            "POST_ONLY"
+                if matches!(
+                    self.product_type.as_str(),
+                    PRODUCT_BINANCE_SPOT | PRODUCT_BINANCE_MARGIN
+                ) =>
+            {
+                ("LIMIT_MAKER", None)
+            }
             "POST_ONLY" => ("LIMIT", Some("GTX")),
             other => return Err(AdapterError::Parse(format!("UnknownOrderType {}", other))),
         };
@@ -156,7 +209,20 @@ impl BinanceRest {
             ("quantity".into(), order.size.clone()),
             ("newClientOrderId".into(), order.client_order_id.clone()),
         ];
-        if let Some(reduce_only) = order.reduce_only {
+        if self.product_type == PRODUCT_BINANCE_MARGIN {
+            // Exchange borrows only the shortfall. No separate loan request/replay.
+            params.push(("sideEffectType".into(), "MARGIN_BUY".into()));
+            params.push(("autoRepayAtCancel".into(), "true".into()));
+            if !self.uni_account {
+                params.push(("isIsolated".into(), "FALSE".into()));
+            }
+        }
+        if let Some(reduce_only) = order.reduce_only.filter(|_| {
+            !matches!(
+                self.product_type.as_str(),
+                PRODUCT_BINANCE_SPOT | PRODUCT_BINANCE_MARGIN
+            )
+        }) {
             // Python adapter passes this through for every product.
             params.push(("reduceOnly".into(), reduce_only.to_string()));
         }
@@ -316,7 +382,7 @@ fn average_price(
     if executed <= Decimal::ZERO {
         return Ok("0".into());
     }
-    if product_type == PRODUCT_BINANCE_SPOT {
+    if matches!(product_type, PRODUCT_BINANCE_SPOT | PRODUCT_BINANCE_MARGIN) {
         let quote =
             decimal(&value_text(data.get("cummulativeQuoteQty")).unwrap_or_else(|| "0".into()))?;
         return Ok(if quote > Decimal::ZERO {

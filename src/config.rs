@@ -22,8 +22,7 @@ pub const REST_API_SPOT_KUCOIN: &str = "https://api.kucoin.com";
 pub const REST_API_OKEX: &str = "https://openapi.okx.com";
 pub const WSS_API_OKEX_PRI: &str = "wss://ws.okx.com:8443/ws/v5/private";
 pub const SIMULATED_REST_API_OKEX: &str = "https://www.okx.com";
-pub const SIMULATED_WSS_API_OKEX_PRI: &str =
-    "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999";
+pub const SIMULATED_WSS_API_OKEX_PRI: &str = "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999";
 
 // ── Binance URL (constants.py:66-84) ────────────────────────────────
 pub const REST_API_SPOT_BINANCE: &str = "https://api.binance.com";
@@ -39,8 +38,7 @@ pub const WSS_API_SPOT_BINANCE: &str = "wss://ws-api.binance.com:443/ws-api/v3";
 pub const WSS_API_SWAP_BINANCE: &str = "wss://fstream.binance.com";
 pub const WSS_API_FUT_BINANCE: &str = "wss://dstream.binance.com";
 pub const WSS_API_PM_BINANCE: &str = "wss://fstream.binance.com/pm";
-pub const SIMULATED_WSS_API_SPOT_BINANCE: &str =
-    "wss://demo-ws-api.binance.com/ws-api/v3";
+pub const SIMULATED_WSS_API_SPOT_BINANCE: &str = "wss://demo-ws-api.binance.com/ws-api/v3";
 pub const SIMULATED_WSS_API_SWAP_BINANCE: &str = "wss://stream.binancefuture.com";
 pub const SIMULATED_WSS_API_FUT_BINANCE: &str = "wss://dstream.binancefuture.com";
 
@@ -55,7 +53,7 @@ pub struct OmsConfig {
     pub account: String,
     /// "bybit" | "kucoin" | "okex" | "binance"
     pub exchange: String,
-    /// bybit: spot/linear/margin；kucoin: spot/fut；binance: spot/swap/fut
+    /// bybit: spot/linear/margin；kucoin: spot/fut；binance: spot/margin/swap/fut
     pub product_type: String,
     #[serde(default)]
     pub simulated: bool,
@@ -165,7 +163,10 @@ impl OmsConfig {
                     }
                 } else {
                     match self.product_type.as_str() {
-                        crate::constants::PRODUCT_BINANCE_SPOT => REST_API_SPOT_BINANCE.to_string(),
+                        crate::constants::PRODUCT_BINANCE_SPOT
+                        | crate::constants::PRODUCT_BINANCE_MARGIN => {
+                            REST_API_SPOT_BINANCE.to_string()
+                        }
                         crate::constants::PRODUCT_BINANCE_SWAP => REST_API_SWAP_BINANCE.to_string(),
                         crate::constants::PRODUCT_BINANCE_FUT => REST_API_FUT_BINANCE.to_string(),
                         other => panic!("unsupported Binance product_type: {}", other),
@@ -207,7 +208,10 @@ impl OmsConfig {
                     }
                 } else {
                     match self.product_type.as_str() {
-                        crate::constants::PRODUCT_BINANCE_SPOT => WSS_API_SPOT_BINANCE.to_string(),
+                        crate::constants::PRODUCT_BINANCE_SPOT
+                        | crate::constants::PRODUCT_BINANCE_MARGIN => {
+                            WSS_API_SPOT_BINANCE.to_string()
+                        }
                         crate::constants::PRODUCT_BINANCE_SWAP => WSS_API_SWAP_BINANCE.to_string(),
                         crate::constants::PRODUCT_BINANCE_FUT => WSS_API_FUT_BINANCE.to_string(),
                         other => panic!("unsupported Binance product_type: {}", other),
@@ -336,7 +340,10 @@ mod tests {
                        "api_key":"k","secret_key":"s","pass_phrase":"p",
                        "broker_code":"abc123"}"#;
         assert_eq!(
-            OmsConfig::from_json_str(raw2).unwrap().broker_code.as_deref(),
+            OmsConfig::from_json_str(raw2)
+                .unwrap()
+                .broker_code
+                .as_deref(),
             Some("abc123")
         );
     }

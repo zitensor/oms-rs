@@ -9,7 +9,7 @@ Rust 版 OMS（订单管理服务），替换 `infrastructure/TradingUtils/wssSe
 | 交易所 | product_type | 说明 |
 |---|---|---|
 | Bybit | `spot` / `linear` / `margin` | margin 按交易对及账户类型选择 `isLeverage=1/0`，均走 `category=spot` |
-| Binance | `spot` / `swap` / `fut` | spot / USDⓈ-M / COIN-M；可选统一账户 spot/UM |
+| Binance | `spot` / `margin` / `swap` / `fut` | margin 按币种路由全仓杠杆（自动借款）/普通现货；支持统一账户 |
 | KuCoin | `fut` / `spot` | spot 实为 margin HF（`autoBorrow`/`autoRepay`） |
 | OKEX | `spot` / `swap` / `fut` / `option` | 全部走 V5 API，合约按 `posSide` 开平仓 |
 
@@ -35,6 +35,35 @@ symbol、client_order_id 和 is_leverage，便于确认实际路径。
 
 普通现货仍需足额余额；此功能不自动借款后再走现金订单，也不修改已有资产、
 挂单或交易所账户模式。Bybit 的借款权限、抵押品及额度限制仍由交易所校验。
+
+## Binance 全仓现货杠杆（v0.3.11）
+
+TradingUnit 设置 `SPOT + MARGIN + CROSS`，或 JSON 设置 `product_type=margin`、
+`margin_mode=cross`。目前只支持实盘；逐仓与模拟杠杆配置在启动时拒绝。
+
+- 从普通 REST 主机读取 `/sapi/v1/margin/allPairs`，全表缓存 30 秒并合并并发查询。
+  支持全仓杠杆的币种走普通账户 `/sapi/v1/margin/order` 或统一账户
+  `/papi/v1/margin/order`；不在支持列表或明确不支持杠杆的币种走
+  `https://api.binance.com/api/v3/order` 普通现货钱包。
+- 杠杆订单买卖均带 `sideEffectType=MARGIN_BUY`：由交易所按不足余额自动借款，
+  余额充足则无需借款。普通全仓明确 `isIsolated=FALSE`；统一账户不传该参数。
+  `autoRepayAtCancel=true` 要求撤单时偿还该订单产生的借款。未启用成交自动还款。
+- 能力查询超时、空表、字段异常时阻止下单；杠杆买/卖方向被禁用时报错。
+  下单拒绝或超时不会换钱包或重复提交。日志 `Binance spot order mode selected`
+  记录 `cash` 或 `cross_margin_auto_borrow`、币种及客户端订单 ID。
+- 查单/撤单保留提交时的钱包选择，不随支持列表变化；未知订单不会猜测通道。
+  同时订阅杠杆与普通现货回报，两边连接成功才报告 `exchange_connected=true`。
+  普通杠杆使用 listen-token 订阅并到期前续期，统一账户保留 PAPI listenKey。
+
+不自动修改交易所账户模式、杠杆倍数、抵押品或划转资产。普通现货与杠杆钱包余额
+分别使用；自动借款仍受 API 权限、抵押品、可借额度及交易所借贷库存限制。
+已有 `spot + uni_account=true` 配置保留历史 PAPI 无自动借款行为；需要显式改为
+`margin` 才启用新路由。订单路由与现有 OMS 订单簿一样存于进程内，升级前需确认
+没有未完成订单；本版本不增加跨重启订单恢复。
+
+接口依据：[Margin 交易](https://developers.binance.com/docs/margin_trading/trade/Margin-Account-New-Order)、
+[Portfolio Margin 交易](https://developers.binance.com/docs/derivatives/portfolio-margin/trade/New-Margin-Order)、
+[Listen Token](https://developers.binance.com/en/docs/products/margin-trading/listen-token-data-stream)。
 
 ## 架构
 
